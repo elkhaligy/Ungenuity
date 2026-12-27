@@ -212,7 +212,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
 
     public bool TryLaunchExternalFile(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || (!File.Exists(filePath) && !Directory.Exists(filePath)))
         {
             return false;
         }

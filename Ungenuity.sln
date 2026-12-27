@@ -21,6 +21,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Ungenuity.App.Avalonia", "s
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Ungenuity.Tests.Windows", "tests\Ungenuity.Tests.Windows\Ungenuity.Tests.Windows.csproj", "{4A7A6717-9E96-4C28-98F3-7D169CA54898}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Ungenuity.Audio.Linux", "src\Ungenuity.Audio.Linux\Ungenuity.Audio.Linux.csproj", "{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -115,6 +117,18 @@ Global
 		{4A7A6717-9E96-4C28-98F3-7D169CA54898}.Release|x64.Build.0 = Release|Any CPU
 		{4A7A6717-9E96-4C28-98F3-7D169CA54898}.Release|x86.ActiveCfg = Release|Any CPU
 		{4A7A6717-9E96-4C28-98F3-7D169CA54898}.Release|x86.Build.0 = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|x64.Build.0 = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Debug|x86.Build.0 = Debug|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|x64.ActiveCfg = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|x64.Build.0 = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|x86.ActiveCfg = Release|Any CPU
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -127,5 +141,6 @@ Global
 		{688E9E58-1DAC-44B5-BA3C-DC75BEC05001} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{684CD5F4-B101-424F-A204-87F552C73F8F} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{4A7A6717-9E96-4C28-98F3-7D169CA54898} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{B5C8E2F4-9D31-4A76-8F1C-6E2A4D9B3C17} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

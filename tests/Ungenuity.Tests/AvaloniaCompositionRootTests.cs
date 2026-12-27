@@ -1,6 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
 using Ungenuity.App.Avalonia.Services;
 using Ungenuity.App.Avalonia.Services.Fallback;
+using Ungenuity.Audio.Linux.Diagnostics;
+using Ungenuity.Audio.Linux.Dsp;
+using Ungenuity.Audio.Linux.Endpoints;
+using Ungenuity.Audio.Linux.Process;
+using Ungenuity.Audio.Linux.Spatial;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
 using Ungenuity.Presentation.Services;
@@ -165,6 +170,28 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.Equal(
             OperatingSystem.IsLinux(),
             provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
+    }
+
+    [Fact]
+    public async Task LinuxLiveCompositionRoot_ResolvesPipeWireServicesWithoutRunningDaemon()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "linux-live-profiles.json");
+        await using ServiceProvider provider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath,
+            isLinuxOverride: true);
+
+        Assert.IsType<DisconnectedHeadsetDriver>(provider.GetRequiredService<IHeadsetDriver>());
+        Assert.IsType<LinuxProcessRunner>(provider.GetRequiredService<ILinuxProcessRunner>());
+        Assert.IsType<PipeWireEndpointService>(provider.GetRequiredService<IAudioEndpointService>());
+        Assert.IsType<PipeWireDspConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
+        Assert.IsType<PipeWireSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
+        Assert.IsType<LinuxAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
+        Assert.IsType<LinuxAudioBackendToolsService>(provider.GetRequiredService<IAudioBackendToolsService>());
+        Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
+        Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
+        Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
+        Assert.NotNull(provider.GetRequiredService<MainViewModel>());
     }
 
     [Fact]

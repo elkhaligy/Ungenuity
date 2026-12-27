@@ -1,0 +1,128 @@
+using Ungenuity.Audio.Linux.Process;
+
+namespace Ungenuity.Tests.LinuxAudio;
+
+internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
+{
+    private readonly MemoryStream? _stdoutStream;
+    private readonly StreamReader? _stdoutReader;
+    private readonly TaskCompletionSource _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public FakeManagedLinuxProcess(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        Stream? customStdoutStream = null)
+    {
+        FileName = fileName;
+        Arguments = [.. arguments];
+
+        if (customStdoutStream is not null)
+        {
+            StandardOutputStream = customStdoutStream;
+            StandardOutputReader = new StreamReader(customStdoutStream, leaveOpen: true);
+        }
+        else
+        {
+            _stdoutStream = new MemoryStream();
+            _stdoutReader = new StreamReader(_stdoutStream, leaveOpen: true);
+            StandardOutputStream = _stdoutStream;
+            StandardOutputReader = _stdoutReader;
+        }
+    }
+
+    public string FileName { get; }
+
+    public IReadOnlyList<string> Arguments { get; }
+
+    public int? ProcessId { get; set; } = 12345;
+
+    public bool HasExited { get; set; }
+
+    public int TerminateCallCount { get; private set; }
+
+    public int DisposeCallCount { get; private set; }
+
+    public Stream? StandardOutputStream { get; }
+
+    public StreamReader? StandardOutputReader { get; }
+
+    public Task WaitForExitAsync(CancellationToken cancellationToken = default) =>
+        HasExited ? Task.CompletedTask : _exitTcs.Task.WaitAsync(cancellationToken);
+
+    public void Terminate(TimeSpan? gracefulTimeout = null)
+    {
+        TerminateCallCount++;
+        HasExited = true;
+        _exitTcs.TrySetResult();
+    }
+
+    public void Dispose()
+    {
+        DisposeCallCount++;
+        if (!HasExited)
+        {
+            Terminate();
+        }
+
+        _stdoutReader?.Dispose();
+        _stdoutStream?.Dispose();
+    }
+}
+
+internal sealed record RecordedCommand(string FileName, IReadOnlyList<string> Arguments);
+
+internal sealed class FakeLinuxProcessRunner : ILinuxProcessRunner
+{
+    public List<RecordedCommand> ExecutedCommands { get; } = [];
+
+    public List<FakeManagedLinuxProcess> StartedProcesses { get; } = [];
+
+    public Func<string, IReadOnlyList<string>, LinuxProcessResult>? CommandHandler { get; set; }
+
+    public Func<string, IReadOnlyList<string>, FakeManagedLinuxProcess>? ManagedProcessFactory { get; set; }
+
+    public Func<string, string?>? ExecutableResolver { get; set; }
+
+    public Task<LinuxProcessResult> RunAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (ExecutedCommands)
+        {
+            ExecutedCommands.Add(new RecordedCommand(fileName, [.. arguments]));
+        }
+
+        if (CommandHandler is null)
+        {
+            return Task.FromResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+        }
+
+        return Task.FromResult(CommandHandler(fileName, arguments));
+    }
+
+    public IManagedLinuxProcess StartManaged(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        bool redirectStandardOutput = false,
+        bool redirectStandardError = false)
+    {
+        FakeManagedLinuxProcess process = ManagedProcessFactory is not null
+            ? ManagedProcessFactory(fileName, arguments)
+            : new FakeManagedLinuxProcess(fileName, arguments);
+
+        lock (StartedProcesses)
+        {
+            StartedProcesses.Add(process);
+        }
+
+        return process;
+    }
+
+    public string? FindExecutable(string executableName) =>
+        ExecutableResolver is not null
+            ? ExecutableResolver(executableName)
+            : $"/usr/bin/{executableName}";
+}
