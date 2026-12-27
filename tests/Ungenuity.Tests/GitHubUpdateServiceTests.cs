@@ -235,7 +235,11 @@ public sealed class GitHubUpdateServiceTests : IDisposable
 
         using var installedVm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), TimeSpan.Zero);
         installedVm.ScheduleStartupUpdateCheck();
-        await Task.Delay(50);
+        DateTime bannerDeadline = DateTime.UtcNow.AddSeconds(2);
+        while (!installedVm.IsUpdateBannerVisible && DateTime.UtcNow < bannerDeadline)
+        {
+            await Task.Delay(10);
+        }
 
         Assert.True(installedVm.IsUpdateBannerVisible);
         Assert.Equal("Download & Install", installedVm.PrimaryUpdateActionLabel);

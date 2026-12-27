@@ -63,7 +63,7 @@ public sealed class WirelessHeadsetDriverBaseTests
     {
         await using var driver = new TestWirelessDriver(
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
-            wakeRefreshDelay: TimeSpan.FromMilliseconds(100));
+            wakeRefreshDelay: TimeSpan.FromMilliseconds(300));
 
         await driver.ConnectAsync();
         await driver.SimulateStandbyAsync();
@@ -71,24 +71,24 @@ public sealed class WirelessHeadsetDriverBaseTests
 
         // Emit 3 rapid wake signals inside the debounce window.
         driver.SimulateWakeEvent();
-        await Task.Delay(25);
+        await Task.Delay(20);
         driver.SimulateWakeEvent();
-        await Task.Delay(25);
+        await Task.Delay(20);
         driver.SimulateWakeEvent();
 
         Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
         Assert.Equal(0, driver.WakeRefreshCount);
 
         await WaitUntilAsync(() => driver.WakeRefreshCount == 1);
-        await Task.Delay(150);
+        await Task.Delay(350);
         Assert.Equal(1, driver.WakeRefreshCount);
 
         // Now verify cancelling a pending wake refresh by dropping back to Standby aborts it.
         await driver.SimulateStandbyAsync();
         driver.SimulateWakeEvent();
-        await Task.Delay(25);
+        await Task.Delay(20);
         await driver.SimulateStandbyAsync();
-        await Task.Delay(180);
+        await Task.Delay(350);
 
         Assert.Equal(HeadsetConnectionState.Standby, driver.ConnectionState);
         Assert.Equal(1, driver.WakeRefreshCount);
@@ -158,7 +158,7 @@ public sealed class WirelessHeadsetDriverBaseTests
         Assert.Equal(0, driver.CloseCount);
     }
 
-    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 5000)
     {
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!condition() && DateTime.UtcNow < deadline)

@@ -240,7 +240,11 @@ public sealed class PassCPresentationTests
 
         audioEq.PlaybackVolumePercent = 42;
         mic.MicVolumePercent = 64;
-        await Task.Delay(50);
+        DateTime errorDeadline = DateTime.UtcNow.AddSeconds(2);
+        while ((eqErrorTitle is null || micErrorTitle is null) && DateTime.UtcNow < errorDeadline)
+        {
+            await Task.Delay(10);
+        }
 
         Assert.Equal("Playback Volume Error", eqErrorTitle);
         Assert.Equal("Microphone Volume Error", micErrorTitle);

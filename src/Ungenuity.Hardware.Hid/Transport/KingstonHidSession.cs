@@ -449,18 +449,15 @@ internal sealed class KingstonHidSession : IAsyncDisposable
             return !IsShuttingDown(ct);
         }
 
-        long pacingTicks = (long)(_writePacingDelay.TotalSeconds * Stopwatch.Frequency);
-        long targetTimestamp = lastWrite + pacingTicks;
-
         while (!IsShuttingDown(ct))
         {
-            long remainingTicks = targetTimestamp - Stopwatch.GetTimestamp();
-            if (remainingTicks <= 0)
+            TimeSpan remaining = _writePacingDelay - Stopwatch.GetElapsedTime(lastWrite);
+            if (remaining <= TimeSpan.Zero)
             {
                 return true;
             }
 
-            int remainingMs = Math.Max(1, (int)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency));
+            int remainingMs = Math.Max(1, (int)Math.Ceiling(remaining.TotalMilliseconds));
             int sliceMs = Math.Min(_readSliceTimeoutMs, remainingMs);
 
             KingstonReadResult slice = _device.ReadSlice(readBuffer, sliceMs);
