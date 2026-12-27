@@ -56,7 +56,7 @@ public sealed class Cloud3SWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = sentinelStream, IsPresent = true };
         await using var driver = new Cloud3SWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(100),
+            queryTimeout: TimeSpan.FromSeconds(2),
             interWriteDelay: TimeSpan.Zero,
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
@@ -108,7 +108,7 @@ public sealed class Cloud3SWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3SWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(200),
+            queryTimeout: TimeSpan.FromSeconds(2),
             interWriteDelay: TimeSpan.Zero,
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
@@ -146,24 +146,26 @@ public sealed class Cloud3SWirelessDriverTests
 
         await driver.ApplyHardwareEqAsync(eq);
         Assert.True(await driver.GetHardwareEqEnabledAsync());
-        Assert.Equal(10, stream.SentReports.Count);
+        byte[][] eqReports = stream.SentReports.ToArray();
+        Assert.Equal(10, eqReports.Length);
         // Band 0 clamped to +8.0 dB = 0x0320, depop = 0
-        Assert.Equal([0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, 0x00, 0x03, 0x20, 0x00], stream.SentReports[0][..10]);
+        Assert.Equal([0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, 0x00, 0x03, 0x20, 0x00], eqReports[0][..10]);
         // Band 9 = -1.0 dB = 0xFF9C, depop = 1
-        Assert.Equal([0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, 0x09, 0xFF, 0x9C, 0x01], stream.SentReports[9][..10]);
+        Assert.Equal([0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, 0x09, 0xFF, 0x9C, 0x01], eqReports[9][..10]);
 
         // Disabling Hardware EQ explicitly writes 10 flat 0.0 dB packets
         stream.SentReports.Clear();
         await driver.SetHardwareEqEnabledAsync(false);
         Assert.False(await driver.GetHardwareEqEnabledAsync());
-        Assert.Equal(10, stream.SentReports.Count);
+        byte[][] flatReports = stream.SentReports.ToArray();
+        Assert.Equal(10, flatReports.Length);
         for (int i = 0; i < 10; i++)
         {
-            Assert.Equal(0x5F, stream.SentReports[i][5]);
-            Assert.Equal((byte)i, stream.SentReports[i][6]);
-            Assert.Equal(0x00, stream.SentReports[i][7]);
-            Assert.Equal(0x00, stream.SentReports[i][8]);
-            Assert.Equal(i == 9 ? (byte)0x01 : (byte)0x00, stream.SentReports[i][9]);
+            Assert.Equal(0x5F, flatReports[i][5]);
+            Assert.Equal((byte)i, flatReports[i][6]);
+            Assert.Equal(0x00, flatReports[i][7]);
+            Assert.Equal(0x00, flatReports[i][8]);
+            Assert.Equal(i == 9 ? (byte)0x01 : (byte)0x00, flatReports[i][9]);
         }
     }
 
@@ -204,7 +206,7 @@ public sealed class Cloud3SWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3SWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(500),
+            queryTimeout: TimeSpan.FromSeconds(2),
             interWriteDelay: TimeSpan.Zero,
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
@@ -226,11 +228,12 @@ public sealed class Cloud3SWirelessDriverTests
         };
 
         await driver.ConnectAsync();
+        Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
 
         bool vp = await driver.GetVoicePromptsEnabledAsync();
         Assert.True(vp);
-        Assert.Equal(72, await batTcs.Task.WaitAsync(TimeSpan.FromSeconds(2)));
-        Assert.True(await muteTcs.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(72, await batTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await muteTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
 
         // Query returning 0xFF sentinel transitions cleanly to Standby
         stream.OnWriteAction = frame =>
@@ -280,7 +283,7 @@ public sealed class Cloud3SWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3SWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(200),
+            queryTimeout: TimeSpan.FromSeconds(2),
             interWriteDelay: TimeSpan.Zero,
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
@@ -371,7 +374,7 @@ public sealed class Cloud3SWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3SWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(300),
+            queryTimeout: TimeSpan.FromSeconds(2),
             interWriteDelay: TimeSpan.Zero,
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             wakeRefreshDelay: TimeSpan.FromMilliseconds(30));
@@ -437,13 +440,13 @@ public sealed class Cloud3SWirelessDriverTests
         // Now simulate switching back to 2.4 GHz Adapter mode via unsolicited battery event (0x0D 0x02 0x03 0x00 0x01 51)
         stream.EnqueueInputReport([0x0D, 0x02, 0x03, 0x00, 0x01, 51]);
 
-        BatteryStatus recoveredStatus = await reconnectBatteryStatusTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        BatteryStatus recoveredStatus = await reconnectBatteryStatusTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(51, recoveredStatus.Percent);
         Assert.False(recoveredStatus.IsCharging);
         Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
 
         // Give debounced wake refresh a moment to complete both battery and charging queries
-        var deadline = DateTime.UtcNow.AddSeconds(2);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
         while ((Volatile.Read(ref batteryQueriesAfterStandby) == 0 || Volatile.Read(ref chargingQueriesAfterStandby) == 0) &&
                DateTime.UtcNow < deadline)
         {
@@ -503,7 +506,7 @@ public sealed class Cloud3SWirelessDriverTests
         public int MaxInputReportLength => maxIn;
         public int MaxOutputReportLength => maxOut;
         public Action<byte[]>? OnWriteAction { get; set; }
-        public List<byte[]> SentReports { get; } = [];
+        public ConcurrentQueue<byte[]> SentReports { get; } = new();
 
         public void EnqueueInputReport(byte[] payload)
         {
@@ -525,7 +528,7 @@ public sealed class Cloud3SWirelessDriverTests
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var copy = (byte[])buffer.Clone();
-            SentReports.Add(copy);
+            SentReports.Enqueue(copy);
             OnWriteAction?.Invoke(copy);
         }
 

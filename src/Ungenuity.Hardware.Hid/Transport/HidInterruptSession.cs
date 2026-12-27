@@ -22,7 +22,9 @@ internal sealed class HidInterruptSession : IAsyncDisposable
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly Lock _pendingGate = new();
     private readonly CancellationTokenSource _readerCts = new();
-    private readonly Task _readerTask;
+    private readonly TaskCompletionSource _readerCompletion =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Thread _readerThread;
 
     private PendingResponse? _pendingResponse;
     private int _disposing;
@@ -45,7 +47,12 @@ internal sealed class HidInterruptSession : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(stream), "MaxOutputReportLength must be at least 1.");
         }
 
-        _readerTask = Task.Run(ReadLoop);
+        _readerThread = new Thread(ReadLoop)
+        {
+            IsBackground = true,
+            Name = $"Ungenuity.HidInterruptReader({_deviceLabel})",
+        };
+        _readerThread.Start();
     }
 
     public string DevicePath => _stream.DevicePath;
@@ -149,7 +156,10 @@ internal sealed class HidInterruptSession : IAsyncDisposable
 
         try
         {
-            await _readerTask.ConfigureAwait(false);
+            if (Environment.CurrentManagedThreadId != _readerThread.ManagedThreadId)
+            {
+                await _readerCompletion.Task.ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException)
         {
@@ -197,57 +207,64 @@ internal sealed class HidInterruptSession : IAsyncDisposable
 
     private void ReadLoop()
     {
-        var readBuffer = new byte[_stream.MaxInputReportLength];
-        CancellationToken ct = _readerCts.Token;
-
-        while (!ct.IsCancellationRequested && Volatile.Read(ref _disposing) == 0)
+        try
         {
-            int bytesRead;
-            try
+            var readBuffer = new byte[_stream.MaxInputReportLength];
+            CancellationToken ct = _readerCts.Token;
+
+            while (!ct.IsCancellationRequested && Volatile.Read(ref _disposing) == 0)
             {
-                bytesRead = _stream.Read(readBuffer, 0, readBuffer.Length);
-            }
-            catch (TimeoutException)
-            {
-                continue;
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
-            {
-                break;
-            }
-            catch (IOException ex)
-            {
-                if (IsShuttingDown(ct))
+                int bytesRead;
+                try
+                {
+                    bytesRead = _stream.Read(readBuffer, 0, readBuffer.Length);
+                }
+                catch (TimeoutException)
+                {
+                    continue;
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
                 {
                     break;
                 }
-
-                HandleUnexpectedFault(ex);
-                return;
-            }
-
-            if (bytesRead <= 0)
-            {
-                if (IsShuttingDown(ct))
+                catch (IOException ex)
                 {
-                    break;
+                    if (IsShuttingDown(ct))
+                    {
+                        break;
+                    }
+
+                    HandleUnexpectedFault(ex);
+                    return;
                 }
 
-                HandleUnexpectedFault(new IOException("HID interrupt stream reached end-of-stream."));
-                return;
+                if (bytesRead <= 0)
+                {
+                    if (IsShuttingDown(ct))
+                    {
+                        break;
+                    }
+
+                    HandleUnexpectedFault(new IOException("HID interrupt stream reached end-of-stream."));
+                    return;
+                }
+
+                // Always copy the received slice into a fresh array before matching or raising events
+                // so subsequent reads can never race with async subscribers or awaiting callers.
+                byte[] packet = readBuffer.AsSpan(0, bytesRead).ToArray();
+                _traceLogger?.LogRx(_deviceLabel, packet);
+
+                if (TryCompletePendingQuery(packet))
+                {
+                    continue;
+                }
+
+                RaiseInputReportReceivedSafe(packet);
             }
-
-            // Always copy the received slice into a fresh array before matching or raising events
-            // so subsequent reads can never race with async subscribers or awaiting callers.
-            byte[] packet = readBuffer.AsSpan(0, bytesRead).ToArray();
-            _traceLogger?.LogRx(_deviceLabel, packet);
-
-            if (TryCompletePendingQuery(packet))
-            {
-                continue;
-            }
-
-            RaiseInputReportReceivedSafe(packet);
+        }
+        finally
+        {
+            _readerCompletion.TrySetResult();
         }
     }
 
