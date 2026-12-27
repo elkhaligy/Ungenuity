@@ -13,7 +13,6 @@ using Ungenuity.Audio.Windows.Diagnostics;
 using Ungenuity.Audio.Windows.Dsp;
 using Ungenuity.Audio.Windows.Endpoints;
 using Ungenuity.Audio.Windows.Input;
-using Ungenuity.Audio.Windows.Profiles;
 using Ungenuity.Audio.Windows.Spatial;
 #endif
 
@@ -32,27 +31,28 @@ public static class AvaloniaCompositionRoot
         var services = new ServiceCollection();
         Func<TopLevel?> resolvedTopLevelProvider = topLevelProvider ?? (static () => null);
 
-#if WINDOWS
-        bool useWindowsLiveServices = !forceFallbackPlatform && OperatingSystem.IsWindows();
-#else
-        bool useWindowsLiveServices = false;
-        _ = forceFallbackPlatform;
-#endif
+        bool enableStartupIntegration = ShouldEnableStartupIntegration(
+            forceFallbackPlatform,
+            OperatingSystem.IsWindows(),
+            OperatingSystem.IsLinux());
 
         services.AddSingleton<IHidTraceLogger>(_ => new FileHidTraceLogger(enabled: hidTraceEnabled));
 
 #if WINDOWS
-        if (useWindowsLiveServices)
+        if (!forceFallbackPlatform && OperatingSystem.IsWindows())
         {
             RegisterWindowsLiveServices(services);
         }
         else
         {
-            RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform, fallbackProfileStorePath);
+            RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform);
         }
 #else
-        RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform, fallbackProfileStorePath);
+        RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform);
 #endif
+
+        services.AddSingleton(_ => new JsonProfileStore(fallbackProfileStorePath));
+        services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<JsonProfileStore>());
 
         services.AddSingleton<IAppSettingsStore>(_ =>
         {
@@ -80,7 +80,7 @@ public static class AvaloniaCompositionRoot
             resolvedTopLevelProvider,
             requestShowWindow,
             requestExitApplication,
-            enableWindowsStartup: useWindowsLiveServices));
+            enableStartupIntegration: enableStartupIntegration));
         services.AddSingleton<IProfileApplierService>(sp => new ProfileApplierService(
             sp.GetRequiredService<IDspConfigWriter>(),
             sp.GetRequiredService<ISpatialAudioService>(),
@@ -128,6 +128,12 @@ public static class AvaloniaCompositionRoot
         return services.BuildServiceProvider();
     }
 
+    internal static bool ShouldEnableStartupIntegration(
+        bool forceFallbackPlatform,
+        bool isWindows,
+        bool isLinux) =>
+        !forceFallbackPlatform && (isWindows || isLinux);
+
 #if WINDOWS
     private static void RegisterWindowsLiveServices(IServiceCollection services)
     {
@@ -165,15 +171,12 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton<IGlobalShortcutService>(sp => sp.GetRequiredService<WindowsRawInputShortcutService>());
         services.AddSingleton<WindowsShortcutAudioCueService>();
         services.AddSingleton<IShortcutAudioCueService>(sp => sp.GetRequiredService<WindowsShortcutAudioCueService>());
-        services.AddSingleton<JsonProfileStore>();
-        services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<JsonProfileStore>());
     }
 #endif
 
     private static void RegisterFallbackPlatformServices(
         IServiceCollection services,
-        bool allowHidDiscovery,
-        string? fallbackProfileStorePath)
+        bool allowHidDiscovery)
     {
         services.AddSingleton<IHeadsetDriver, DisconnectedHeadsetDriver>();
         services.AddSingleton<IHeadsetDriverDiscovery>(sp => allowHidDiscovery
@@ -186,6 +189,5 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton<IAudioEndpointService, NoOpAudioEndpointService>();
         services.AddSingleton<IGlobalShortcutService, NoOpGlobalShortcutService>();
         services.AddSingleton<IShortcutAudioCueService>(NoOpShortcutAudioCueService.Instance);
-        services.AddSingleton<IProfileStore>(_ => new FallbackJsonProfileStore(fallbackProfileStorePath));
     }
 }

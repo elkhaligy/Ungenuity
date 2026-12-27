@@ -52,7 +52,7 @@ public sealed class MinimizedStartupTests : IDisposable
         string autostartDir = Path.Combine(_tempDir, "autostart");
         var shell = new AvaloniaPlatformShellService(
             topLevelProvider: static () => null,
-            enableWindowsStartup: true,
+            enableStartupIntegration: true,
             executablePathOverride: "/opt/ungenuity/Ungenuity",
             linuxAutostartDirectoryOverride: autostartDir,
             isLinuxOverride: true);

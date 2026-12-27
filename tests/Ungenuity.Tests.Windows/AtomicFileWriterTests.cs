@@ -1,7 +1,7 @@
 using System.Text;
 using Ungenuity.Audio.Windows.IO;
 
-namespace Ungenuity.Tests;
+namespace Ungenuity.Tests.Windows;
 
 public sealed class AtomicFileWriterTests : IDisposable
 {

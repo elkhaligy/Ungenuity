@@ -36,7 +36,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
         Func<TopLevel?> topLevelProvider,
         Action? onShowMainWindow = null,
         Action? onExitApplication = null,
-        bool enableWindowsStartup = true,
+        bool enableStartupIntegration = true,
         string? executablePathOverride = null,
         string? runRegistrySubKeyOverride = null,
         string? linuxAutostartDirectoryOverride = null,
@@ -45,7 +45,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
         _topLevelProvider = topLevelProvider ?? throw new ArgumentNullException(nameof(topLevelProvider));
         _onShowMainWindow = onShowMainWindow;
         _onExitApplication = onExitApplication;
-        _enableStartupIntegration = enableWindowsStartup;
+        _enableStartupIntegration = enableStartupIntegration;
         _executablePath = ResolveExecutablePath(executablePathOverride);
         _useLinuxAutostart = isLinuxOverride ?? (!string.IsNullOrWhiteSpace(linuxAutostartDirectoryOverride) || OperatingSystem.IsLinux());
         _linuxAutostartDirectory = !string.IsNullOrWhiteSpace(linuxAutostartDirectoryOverride)

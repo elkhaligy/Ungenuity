@@ -1,7 +1,7 @@
 using Ungenuity.Audio.Windows.Input;
 using Ungenuity.Core.Models.Shortcuts;
 
-namespace Ungenuity.Tests;
+namespace Ungenuity.Tests.Windows;
 
 public sealed class RawInputShortcutStateMachineTests
 {

@@ -1,15 +1,20 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Ungenuity.Audio.Windows.IO;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
 
-namespace Ungenuity.Audio.Windows.Profiles;
+namespace Ungenuity.Presentation.Services;
 
+/// <summary>
+/// Cross-platform JSON profile store using atomic temp-file writes, one-time legacy CloudControl migration,
+/// and an automatic in-memory fallback when the config directory is unavailable or read-only.
+/// </summary>
 public sealed class JsonProfileStore : IProfileStore
 {
     private const int CurrentSchemaVersion = 1;
 
+    private static readonly UTF8Encoding Utf8WithoutBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -20,6 +25,7 @@ public sealed class JsonProfileStore : IProfileStore
 
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private readonly string? _legacyFilePath;
+    private ProfileStoreDocument? _inMemoryDocument;
 
     public JsonProfileStore(string? filePathOverride = null, string? legacyFilePathOverride = null)
     {
@@ -37,17 +43,14 @@ public sealed class JsonProfileStore : IProfileStore
 
     public string FilePath { get; }
 
-    public static string GetDefaultFilePath()
-    {
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(appData, "Ungenuity", "profiles.json");
-    }
+    public static string GetDefaultFilePath() =>
+        Path.Combine(ResolveAppDataDirectory(), "Ungenuity", "profiles.json");
 
-    public static string GetLegacyFilePath()
-    {
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(appData, "CloudControl", "profiles.json");
-    }
+    public static string GetLegacyFilePath() =>
+        Path.Combine(ResolveAppDataDirectory(), "CloudControl", "profiles.json");
+
+    public static IReadOnlyList<UserProfile> CreateDefaultProfiles() =>
+        UserProfile.CreateDefaultProfiles();
 
     public async Task<IReadOnlyList<UserProfile>> LoadAllAsync(CancellationToken cancellationToken = default)
     {
@@ -187,37 +190,53 @@ public sealed class JsonProfileStore : IProfileStore
         }
     }
 
-    public static IReadOnlyList<UserProfile> CreateDefaultProfiles() =>
-        UserProfile.CreateDefaultProfiles();
-
     private async Task<ProfileStoreDocument> LoadOrInitializeLockedAsync(CancellationToken cancellationToken)
     {
+        if (_inMemoryDocument is not null)
+        {
+            return _inMemoryDocument;
+        }
+
         await TryMigrateLegacyProfilesLockedAsync(cancellationToken).ConfigureAwait(false);
 
-        if (!File.Exists(FilePath))
+        try
         {
-            var seeded = CreateSeedDocument();
+            if (!File.Exists(FilePath))
+            {
+                ProfileStoreDocument seeded = CreateSeedDocument();
+                await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
+                return seeded;
+            }
+
+            string json = await File.ReadAllTextAsync(FilePath, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                ProfileStoreDocument seeded = CreateSeedDocument();
+                await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
+                return seeded;
+            }
+
+            ProfileStoreDocument? loaded = JsonSerializer.Deserialize<ProfileStoreDocument>(json, SerializerOptions);
+            if (loaded is null || loaded.Profiles is null)
+            {
+                ProfileStoreDocument seeded = CreateSeedDocument();
+                await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
+                return seeded;
+            }
+
+            return loaded;
+        }
+        catch (JsonException)
+        {
+            ProfileStoreDocument seeded = CreateSeedDocument();
             await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
             return seeded;
         }
-
-        string json = await File.ReadAllTextAsync(FilePath, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(json))
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            var seeded = CreateSeedDocument();
-            await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
-            return seeded;
+            _inMemoryDocument = CreateSeedDocument();
+            return _inMemoryDocument;
         }
-
-        var loaded = JsonSerializer.Deserialize<ProfileStoreDocument>(json, SerializerOptions);
-        if (loaded is null || loaded.Profiles is null)
-        {
-            var seeded = CreateSeedDocument();
-            await PersistLockedAsync(seeded, cancellationToken).ConfigureAwait(false);
-            return seeded;
-        }
-
-        return loaded;
     }
 
     private async Task TryMigrateLegacyProfilesLockedAsync(CancellationToken cancellationToken)
@@ -244,12 +263,107 @@ public sealed class JsonProfileStore : IProfileStore
                 return;
             }
 
-            await AtomicFileWriter.WriteAllTextAsync(FilePath, legacyJson, cancellationToken).ConfigureAwait(false);
+            await WriteAtomicallyAsync(FilePath, legacyJson, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             // Ignore unreadable or corrupt legacy profiles; caller will safely seed defaults.
         }
+    }
+
+    private async Task PersistLockedAsync(ProfileStoreDocument document, CancellationToken cancellationToken)
+    {
+        if (_inMemoryDocument is not null)
+        {
+            _inMemoryDocument = document;
+            return;
+        }
+
+        string json = JsonSerializer.Serialize(document, SerializerOptions);
+        try
+        {
+            await WriteAtomicallyAsync(FilePath, json, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _inMemoryDocument = document;
+        }
+    }
+
+    private static async Task WriteAtomicallyAsync(string targetPath, string content, CancellationToken cancellationToken)
+    {
+        string fullTargetPath = Path.GetFullPath(targetPath);
+        string? directory = Path.GetDirectoryName(fullTargetPath);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            throw new IOException($"Target path '{targetPath}' must include a directory.");
+        }
+
+        Directory.CreateDirectory(directory);
+        string tempPath = Path.Combine(directory, $"{Path.GetFileName(fullTargetPath)}.{Guid.NewGuid():N}.tmp");
+        byte[] payload = Utf8WithoutBom.GetBytes(content);
+
+        try
+        {
+            await using (var stream = new FileStream(
+                tempPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                useAsync: true))
+            {
+                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+
+            ClearReadOnlyIfSet(fullTargetPath);
+            File.Move(tempPath, fullTargetPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of failed temp write.
+            }
+        }
+    }
+
+    private static void ClearReadOnlyIfSet(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            // Target disappeared concurrently; proceed with move.
+        }
+    }
+
+    private static string ResolveAppDataDirectory()
+    {
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        return string.IsNullOrWhiteSpace(appData)
+            ? Path.GetTempPath()
+            : appData;
     }
 
     private static ProfileStoreDocument CreateSeedDocument()
@@ -259,12 +373,6 @@ public sealed class JsonProfileStore : IProfileStore
             CurrentSchemaVersion,
             defaults[0].Id,
             defaults);
-    }
-
-    private Task PersistLockedAsync(ProfileStoreDocument document, CancellationToken cancellationToken)
-    {
-        string json = JsonSerializer.Serialize(document, SerializerOptions);
-        return AtomicFileWriter.WriteAllTextAsync(FilePath, json, cancellationToken);
     }
 
     private sealed record ProfileStoreDocument(

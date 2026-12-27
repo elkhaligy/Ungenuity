@@ -4,7 +4,7 @@ using Ungenuity.Audio.Windows.Dsp;
 using Ungenuity.Audio.Windows.Spatial;
 using Ungenuity.Core.Models;
 
-namespace Ungenuity.Tests;
+namespace Ungenuity.Tests.Windows;
 
 public sealed class EqualizerApoConfigWriterTests : IDisposable
 {

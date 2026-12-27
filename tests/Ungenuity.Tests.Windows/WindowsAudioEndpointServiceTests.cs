@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using Ungenuity.Audio.Windows.Endpoints;
 using Ungenuity.Core.Models;
 
-namespace Ungenuity.Tests;
+namespace Ungenuity.Tests.Windows;
 
 public sealed class WindowsAudioEndpointServiceTests
 {

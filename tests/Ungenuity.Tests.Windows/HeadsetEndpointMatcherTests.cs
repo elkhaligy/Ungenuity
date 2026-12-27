@@ -1,7 +1,7 @@
 using Ungenuity.Audio.Windows.Endpoints;
 using Ungenuity.Core.Models;
 
-namespace Ungenuity.Tests;
+namespace Ungenuity.Tests.Windows;
 
 public sealed class HeadsetEndpointMatcherTests
 {
@@ -230,5 +230,41 @@ public sealed class HeadsetEndpointMatcherTests
             HeadsetEndpointMatcher.CaptureConnectorToken);
         Assert.NotNull(capture);
         Assert.Equal("{dddddddd-dddd-dddd-dddd-dddddddddddd}", capture.EndpointGuid);
+    }
+
+    [Fact]
+    public void EndpointMatcher_MatchesLocalizedNorwegianCloudAlphaWirelessEndpoints()
+    {
+        var playback = new[]
+        {
+            new AudioEndpointInfo(
+                "{0.0.0.00000000}.{8932918e-2511-4d9b-8966-dec4252c6bf5}",
+                "Hodetelefoner (HyperX Cloud Alpha Wireless)",
+                IsDefault: true,
+                DeviceInterfaceFriendlyName: "HyperX Cloud Alpha Wireless"),
+        };
+
+        var capture = new[]
+        {
+            new AudioEndpointInfo(
+                "{0.0.1.00000000}.{693d119c-c835-4e43-885a-459825b2fddd}",
+                "Mikrofon (HyperX Cloud Alpha Wireless)",
+                IsDefault: false,
+                DeviceInterfaceFriendlyName: "HyperX Cloud Alpha Wireless"),
+        };
+
+        AudioEndpointInfo? pbMatch = HeadsetEndpointMatcher.FindBestMatch(
+            playback,
+            HeadsetAudioTarget.CloudAlphaWireless.EndpointNameToken,
+            HeadsetEndpointMatcher.PlaybackConnectorToken);
+        AudioEndpointInfo? capMatch = HeadsetEndpointMatcher.FindBestMatch(
+            capture,
+            HeadsetAudioTarget.CloudAlphaWireless.EndpointNameToken,
+            HeadsetEndpointMatcher.CaptureConnectorToken);
+
+        Assert.NotNull(pbMatch);
+        Assert.Equal("{8932918e-2511-4d9b-8966-dec4252c6bf5}", pbMatch.EndpointGuid);
+        Assert.NotNull(capMatch);
+        Assert.Equal("{693d119c-c835-4e43-885a-459825b2fddd}", capMatch.EndpointGuid);
     }
 }

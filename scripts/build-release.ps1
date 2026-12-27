@@ -13,7 +13,9 @@ $publishDir = Join-Path $repoRoot "artifacts\publish\win-x64"
 $releaseDir = Join-Path $repoRoot "artifacts\release"
 $appProject = Join-Path $repoRoot "src\Ungenuity.App.Avalonia\Ungenuity.App.Avalonia.csproj"
 $testsProject = Join-Path $repoRoot "tests\Ungenuity.Tests\Ungenuity.Tests.csproj"
-$testsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests\bin\Release\net10.0-windows\Ungenuity.Tests.dll"
+$testsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests\bin\Release\net10.0\Ungenuity.Tests.dll"
+$windowsTestsProject = Join-Path $repoRoot "tests\Ungenuity.Tests.Windows\Ungenuity.Tests.Windows.csproj"
+$windowsTestsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests.Windows\bin\Release\net10.0-windows\Ungenuity.Tests.Windows.dll"
 $issPath = Join-Path $repoRoot "installer\Ungenuity.iss"
 
 $normalizedEqApoSha256 = $EqApoSha256.Trim().ToLowerInvariant()
@@ -58,12 +60,22 @@ if (-not $SkipTests) {
     Write-Host "==> [1/7] Building and running unit tests..." -ForegroundColor Cyan
     & dotnet build $testsProject -c Release /nr:false
     if ($LASTEXITCODE -ne 0) {
-        throw "Test project build failed with exit code $LASTEXITCODE."
+        throw "Cross-platform test project build failed with exit code $LASTEXITCODE."
+    }
+
+    & dotnet build $windowsTestsProject -c Release /nr:false
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows test project build failed with exit code $LASTEXITCODE."
     }
 
     & dotnet vstest $testsAssembly
     if ($LASTEXITCODE -ne 0) {
-        throw "Unit tests failed with exit code $LASTEXITCODE."
+        throw "Cross-platform unit tests failed with exit code $LASTEXITCODE."
+    }
+
+    & dotnet vstest $windowsTestsAssembly
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows unit tests failed with exit code $LASTEXITCODE."
     }
 }
 else {

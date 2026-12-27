@@ -1,15 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
 using Ungenuity.App.Avalonia.Services;
 using Ungenuity.App.Avalonia.Services.Fallback;
-using Ungenuity.Audio.Windows.Diagnostics;
-using Ungenuity.Audio.Windows.Dsp;
-using Ungenuity.Audio.Windows.Endpoints;
-using Ungenuity.Audio.Windows.Input;
-using Ungenuity.Audio.Windows.Profiles;
-using Ungenuity.Audio.Windows.Spatial;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
-using Ungenuity.Hardware.Hid.Drivers;
 using Ungenuity.Presentation.Services;
 using Ungenuity.Presentation.ViewModels;
 
@@ -45,7 +38,7 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.IsType<NoOpAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
         Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
         Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
-        Assert.IsType<FallbackJsonProfileStore>(provider.GetRequiredService<IProfileStore>());
+        Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
 
         var shell = provider.GetRequiredService<IPlatformShellService>();
         Assert.False(shell.SupportsLaunchOnStartup);
@@ -67,29 +60,69 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         await shell.CopyTextToClipboardAsync("test");
     }
 
-    [Fact]
-    public async Task WindowsCompositionRoot_ResolvesLiveDriversAudioAndProfileStore()
+    [Theory]
+    [InlineData(false, true, false, true)]
+    [InlineData(false, false, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, false)]
+    public void ShouldEnableStartupIntegration_ReturnsTrueOnlyForLiveWindowsOrLinux(
+        bool forceFallbackPlatform,
+        bool isWindows,
+        bool isLinux,
+        bool expected)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
+        Assert.Equal(
+            expected,
+            AvaloniaCompositionRoot.ShouldEnableStartupIntegration(forceFallbackPlatform, isWindows, isLinux));
+    }
 
+    [Fact]
+    public void AvaloniaPlatformShellService_SupportsLaunchOnStartup_RespectsEnableStartupIntegrationForLinuxAndFallback()
+    {
+        string autostartDir = Path.Combine(_tempDir, "autostart");
+
+        var linuxLiveWithOverride = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: true,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            linuxAutostartDirectoryOverride: autostartDir,
+            isLinuxOverride: true);
+        Assert.True(linuxLiveWithOverride.SupportsLaunchOnStartup);
+
+        var linuxLiveDefaultXdg = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: true,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            isLinuxOverride: true);
+        Assert.True(linuxLiveDefaultXdg.SupportsLaunchOnStartup);
+
+        var linuxFallback = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: false,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            linuxAutostartDirectoryOverride: autostartDir,
+            isLinuxOverride: true);
+        Assert.False(linuxFallback.SupportsLaunchOnStartup);
+
+        var defaultFallback = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: false);
+        Assert.False(defaultFallback.SupportsLaunchOnStartup);
+    }
+
+    [Fact]
+    public async Task LiveCompositionRoot_OnNet10_UsesSharedJsonProfileStoreAndMatchesPlatformStartupSupport()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "live-profiles.json");
         await using ServiceProvider provider = AvaloniaCompositionRoot.BuildServiceProvider(
-            forceFallbackPlatform: false);
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath);
 
-        var wiredDriver = Assert.IsType<Cloud3WiredDriver>(provider.GetRequiredService<IHeadsetDriver>());
-        Assert.Same(provider.GetRequiredService<IHidTraceLogger>(), wiredDriver.TraceLogger);
-        Assert.IsType<EqualizerApoConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
-        Assert.IsType<WindowsAudioEndpointService>(provider.GetRequiredService<IAudioEndpointService>());
-        Assert.IsType<WindowsRawInputShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
-        Assert.IsType<WindowsShortcutAudioCueService>(provider.GetRequiredService<IShortcutAudioCueService>());
-        Assert.IsType<SpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
-        Assert.IsType<AudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
         Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
-        Assert.IsType<ProfileApplierService>(provider.GetRequiredService<IProfileApplierService>());
-        Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
-        Assert.NotNull(provider.GetRequiredService<MainViewModel>());
+        Assert.Equal(
+            OperatingSystem.IsLinux(),
+            provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
     }
 
     [Fact]
