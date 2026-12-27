@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using Ungenuity.Core.Capabilities;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
@@ -14,7 +13,7 @@ namespace Ungenuity.Hardware.Hid.Drivers;
 /// non-mutating DSP status (0x0A), battery/charging telemetry, and hardware mic mute / 7.1 surround events.
 /// </summary>
 public sealed class Cloud2WirelessKingstonDriver
-    : IHeadsetDriver,
+    : WirelessHeadsetDriverBase,
       ISidetoneControl,
       IBatteryMonitor,
       IAutoPowerOffControl,
@@ -30,52 +29,30 @@ public sealed class Cloud2WirelessKingstonDriver
         HeadsetCapabilities.HardwareSurroundStatus;
 
     private const int TransientZeroDebounceCount = 3;
-
-    private static readonly TimeSpan DefaultQueryTimeout = TimeSpan.FromMilliseconds(900);
-    private static readonly TimeSpan DefaultFallbackPollInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan DefaultWakeRefreshDelay = TimeSpan.FromMilliseconds(500);
 
     private readonly IKingstonHidTransport _transport;
-    private readonly IHidTraceLogger? _traceLogger;
-    private readonly TimeSpan _queryTimeout;
-    private readonly TimeSpan _fallbackPollInterval;
-    private readonly TimeSpan _wakeRefreshDelay;
     private readonly TimeSpan _writePacingDelay;
     private readonly TimeSpan _readSliceTimeout;
-    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
-    private readonly Lock _telemetryGate = new();
-    private readonly CancellationTokenSource _disposeCts = new();
 
     private KingstonHidSession? _session;
-    private Timer? _pollTimer;
-    private CancellationTokenSource? _wakeRefreshCts;
-    private int _connectionState = (int)HeadsetConnectionState.Disconnected;
-    private int _lastBatteryPercent = -1;
     private int? _lastBatteryVoltageMv;
     private int _consecutiveTransientZeroCount;
     private Cloud2WirelessKingstonProtocol.KingstonChargingState? _lastChargingState;
-    private bool? _lastIsCharging;
     private int? _lastAutoPowerOffMinutes;
     private string? _firmwareVersion;
+    private bool _lastProbeQueriedConnection;
+    private TelemetryDelta _pendingConnectProbeDelta;
     private int _sidetoneEnabled = -1;         // -1 = unknown, 0 = off, 1 = on
     private int _hardwareMicMuted = -1;        // -1 = unknown, 0 = unmuted, 1 = muted
     private int _hardwareSurroundEnabled = -1; // -1 = unknown, 0 = stereo, 1 = 7.1 on
-    private int _wakeRefreshPending;
-    private int _pollInFlight;
-    private bool _shouldStayConnected;
-    private bool _watcherSubscribed;
-    private int _disposed;
-
-    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
-
-    private string DeviceLabel => $"{DisplayName} (0x{Cloud2WirelessKingstonProtocol.ProductId:X4})";
 
     public Cloud2WirelessKingstonDriver(IHidTraceLogger? traceLogger = null)
         : this(
             new PlatformKingstonHidTransport(),
             traceLogger,
-            DefaultQueryTimeout,
-            DefaultFallbackPollInterval,
+            DefaultWirelessQueryTimeout,
+            DefaultWirelessFallbackPollInterval,
             DefaultWakeRefreshDelay,
             KingstonHidSession.DefaultWritePacingDelay,
             KingstonHidSession.DefaultReadSliceTimeout)
@@ -90,22 +67,13 @@ public sealed class Cloud2WirelessKingstonDriver
         TimeSpan? wakeRefreshDelay = null,
         TimeSpan? writePacingDelay = null,
         TimeSpan? readSliceTimeout = null)
+        : base(
+            traceLogger,
+            queryTimeout,
+            fallbackPollInterval,
+            wakeRefreshDelay ?? DefaultWakeRefreshDelay)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-        _traceLogger = traceLogger;
-        _queryTimeout = queryTimeout ?? DefaultQueryTimeout;
-        if (_queryTimeout <= TimeSpan.Zero)
-        {
-            throw new ArgumentOutOfRangeException(nameof(queryTimeout));
-        }
-
-        _fallbackPollInterval = fallbackPollInterval ?? DefaultFallbackPollInterval;
-        _wakeRefreshDelay = wakeRefreshDelay ?? DefaultWakeRefreshDelay;
-        if (_wakeRefreshDelay < TimeSpan.Zero)
-        {
-            throw new ArgumentOutOfRangeException(nameof(wakeRefreshDelay));
-        }
-
         _writePacingDelay = writePacingDelay ?? KingstonHidSession.DefaultWritePacingDelay;
         if (_writePacingDelay < TimeSpan.Zero)
         {
@@ -119,21 +87,21 @@ public sealed class Cloud2WirelessKingstonDriver
         }
     }
 
-    public string DisplayName => DefaultDisplayName;
+    public override string DisplayName => DefaultDisplayName;
 
-    public HeadsetCapabilities Capabilities => SupportedCapabilities;
+    public override HeadsetCapabilities Capabilities => SupportedCapabilities;
 
-    public HeadsetAudioTarget AudioTarget => HeadsetAudioTarget.Cloud2WirelessKingston;
+    public override HeadsetAudioTarget AudioTarget => HeadsetAudioTarget.Cloud2WirelessKingston;
 
-    public ushort? VendorId => Cloud2WirelessKingstonProtocol.VendorId;
+    public override ushort? VendorId => Cloud2WirelessKingstonProtocol.VendorId;
 
-    public ushort? ProductId => Cloud2WirelessKingstonProtocol.ProductId;
+    public override ushort? ProductId => Cloud2WirelessKingstonProtocol.ProductId;
 
-    public string? FirmwareVersion
+    public override string? FirmwareVersion
     {
         get
         {
-            lock (_telemetryGate)
+            lock (TelemetryGate)
             {
                 return _firmwareVersion;
             }
@@ -142,21 +110,15 @@ public sealed class Cloud2WirelessKingstonDriver
 
     public IReadOnlyList<int> SupportedAutoPowerOffMinutes => IAutoPowerOffControl.DefaultSupportedMinutes;
 
-    public HeadsetConnectionState ConnectionState => (HeadsetConnectionState)Volatile.Read(ref _connectionState);
-
-    public bool IsConnected => ConnectionState == HeadsetConnectionState.Connected;
-
     public bool? IsHardwareMicMuted => ReadTriState(ref _hardwareMicMuted);
 
     public bool? IsHardwareSurroundEnabled => ReadTriState(ref _hardwareSurroundEnabled);
-
-    internal IHidTraceLogger? TraceLogger => _traceLogger;
 
     internal int? CachedBatteryVoltageMv
     {
         get
         {
-            lock (_telemetryGate)
+            lock (TelemetryGate)
             {
                 return _lastBatteryVoltageMv;
             }
@@ -167,38 +129,25 @@ public sealed class Cloud2WirelessKingstonDriver
     {
         get
         {
-            lock (_telemetryGate)
+            lock (TelemetryGate)
             {
                 return _lastChargingState;
             }
         }
     }
 
-    internal bool? CachedIsCharging
-    {
-        get
-        {
-            lock (_telemetryGate)
-            {
-                return _lastIsCharging;
-            }
-        }
-    }
+    internal bool? CachedIsCharging => CachedIsChargingFlag;
 
     internal int? CachedAutoPowerOffMinutes
     {
         get
         {
-            lock (_telemetryGate)
+            lock (TelemetryGate)
             {
                 return _lastAutoPowerOffMinutes;
             }
         }
     }
-
-    public event EventHandler<bool>? ConnectionChanged;
-
-    public event EventHandler<HeadsetConnectionState>? ConnectionStateChanged;
 
     public event EventHandler<int>? BatteryLevelChanged;
 
@@ -209,123 +158,6 @@ public sealed class Cloud2WirelessKingstonDriver
     public event EventHandler<bool>? HardwareSurroundChanged;
 
     public event EventHandler<bool>? SidetoneEnabledChanged;
-
-    public async Task ConnectAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-
-        HeadsetConnectionState? stateChangeToRaise = null;
-        TelemetryDelta initialDelta = default;
-
-        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            ObjectDisposedException.ThrowIf(IsDisposed, this);
-
-            if (_session is null ||
-                !_transport.IsDevicePresent(
-                    Cloud2WirelessKingstonProtocol.VendorId,
-                    Cloud2WirelessKingstonProtocol.ProductId,
-                    Cloud2WirelessKingstonProtocol.TargetUsagePage,
-                    Cloud2WirelessKingstonProtocol.TargetUsage,
-                    Cloud2WirelessKingstonProtocol.ReportLength,
-                    Cloud2WirelessKingstonProtocol.ReportLength,
-                    Cloud2WirelessKingstonProtocol.ExpectedFeatureReportLength,
-                    Cloud2WirelessKingstonProtocol.OutputReportId,
-                    _session.DevicePath))
-            {
-                await CloseSessionLockedAsync().ConfigureAwait(false);
-
-                if (!TryOpenSession(out KingstonHidSession? openedSession))
-                {
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-                    _traceLogger?.LogInfo(DeviceLabel, "Control interface not found or could not be opened.");
-                    throw new IOException(
-                        $"Kingston HyperX Cloud II Wireless HID receiver (VID 0x{Cloud2WirelessKingstonProtocol.VendorId:X4}, " +
-                        $"PID 0x{Cloud2WirelessKingstonProtocol.ProductId:X4}, " +
-                        $"Usage 0x{Cloud2WirelessKingstonProtocol.TargetUsagePage:X4}:0x{Cloud2WirelessKingstonProtocol.TargetUsage:X4}, " +
-                        $"ReportLength {Cloud2WirelessKingstonProtocol.ReportLength}) was not found or could not be opened.");
-                }
-
-                _session = openedSession;
-                _traceLogger?.LogInfo(DeviceLabel, $"Opened control interface: {openedSession.DevicePath}");
-            }
-
-            _shouldStayConnected = true;
-            EnsureWatcherSubscribedLocked();
-
-            KingstonHidSession activeSession = _session!;
-            (bool linked, bool queriedConnectionDuringProbe, TelemetryDelta probeDelta) =
-                await ProbeLinkAsync(activeSession, cancellationToken).ConfigureAwait(false);
-
-            initialDelta = initialDelta.Merge(probeDelta);
-
-            if (!linked)
-            {
-                StopPollTimer();
-                ResetTelemetryOnStandbyOrDisconnect();
-                stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Standby);
-                _traceLogger?.LogInfo(DeviceLabel, "Transitioned to Standby after initial link probe.");
-                return;
-            }
-
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Connected);
-            StartPollTimer();
-            _traceLogger?.LogInfo(DeviceLabel, "Transitioned to Connected.");
-
-            TelemetryDelta telemetryDelta = await QueryInitialTelemetryBestEffortAsync(
-                activeSession,
-                includeBattery: false,
-                includeConnection: !queriedConnectionDuringProbe,
-                cancellationToken).ConfigureAwait(false);
-            initialDelta = initialDelta.Merge(telemetryDelta);
-        }
-        finally
-        {
-            _lifecycleLock.Release();
-            RaiseConnectionNotifications(stateChangeToRaise);
-            RaiseTelemetryNotifications(initialDelta);
-        }
-    }
-
-    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        HeadsetConnectionState? stateChangeToRaise = null;
-        bool lockAcquired = false;
-
-        try
-        {
-            await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            lockAcquired = true;
-
-            _shouldStayConnected = false;
-            UnsubscribeWatcherLocked();
-            CancelWakeRefreshSafe();
-            StopPollTimer();
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            ResetTelemetryOnStandbyOrDisconnect();
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-            _traceLogger?.LogInfo(DeviceLabel, "Disconnected.");
-        }
-        catch (ObjectDisposedException)
-        {
-            // Concurrent disposal already tore down the driver.
-        }
-        finally
-        {
-            if (lockAcquired)
-            {
-                _lifecycleLock.Release();
-            }
-
-            RaiseConnectionNotifications(stateChangeToRaise);
-        }
-    }
 
     public async Task<bool> GetSidetoneEnabledAsync(CancellationToken cancellationToken = default)
     {
@@ -342,7 +174,7 @@ public sealed class Cloud2WirelessKingstonDriver
             byte[] dspReply = await session.QueryAsync(
                 Cloud2WirelessKingstonProtocol.BuildGetDspStatus(),
                 static packet => Cloud2WirelessKingstonProtocol.IsBitmaskStatusReport(packet.Span),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetDspStatusForSidetone").ConfigureAwait(false);
 
@@ -408,7 +240,7 @@ public sealed class Cloud2WirelessKingstonDriver
                 static packet => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     packet.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdGetAutoPowerOff),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetAutoPowerOff").ConfigureAwait(false);
         }
@@ -433,7 +265,7 @@ public sealed class Cloud2WirelessKingstonDriver
             throw new InvalidOperationException("Unexpected auto shut-off response from Kingston Cloud II Wireless receiver.");
         }
 
-        lock (_telemetryGate)
+        lock (TelemetryGate)
         {
             _lastAutoPowerOffMinutes = minutes;
         }
@@ -461,7 +293,7 @@ public sealed class Cloud2WirelessKingstonDriver
             throw;
         }
 
-        lock (_telemetryGate)
+        lock (TelemetryGate)
         {
             _lastAutoPowerOffMinutes = clamped;
         }
@@ -474,13 +306,13 @@ public sealed class Cloud2WirelessKingstonDriver
                 static packet => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     packet.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdGetAutoPowerOff),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.VerifyAutoPowerOff").ConfigureAwait(false);
 
             if (Cloud2WirelessKingstonProtocol.TryParseAutoPowerOffReport(verifyReply, out int verifiedMinutes))
             {
-                lock (_telemetryGate)
+                lock (TelemetryGate)
                 {
                     _lastAutoPowerOffMinutes = verifiedMinutes;
                 }
@@ -508,13 +340,13 @@ public sealed class Cloud2WirelessKingstonDriver
                 static packet => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     packet.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdBattery),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetBattery").ConfigureAwait(false);
         }
         catch (KingstonWriteRejectedException ex)
         {
-            int cached = ReadCachedBatteryPercent();
+            int cached = CachedBatteryPercent;
             if (cached >= 0)
             {
                 return cached;
@@ -549,7 +381,7 @@ public sealed class Cloud2WirelessKingstonDriver
 
         if (!accepted)
         {
-            int cached = ReadCachedBatteryPercent();
+            int cached = CachedBatteryPercent;
             if (cached >= 0)
             {
                 return cached;
@@ -572,7 +404,7 @@ public sealed class Cloud2WirelessKingstonDriver
                 static packet => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     packet.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdCharging),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetCharging").ConfigureAwait(false);
         }
@@ -602,53 +434,278 @@ public sealed class Cloud2WirelessKingstonDriver
         return Cloud2WirelessKingstonProtocol.IsActivelyCharging(chargingState);
     }
 
-    public async ValueTask DisposeAsync()
+    protected override bool HasOpenTransportLocked => _session is not null;
+
+    protected override bool IsTransportOpenAndPresentLocked() =>
+        _session is not null &&
+        _transport.IsDevicePresent(
+            Cloud2WirelessKingstonProtocol.VendorId,
+            Cloud2WirelessKingstonProtocol.ProductId,
+            Cloud2WirelessKingstonProtocol.TargetUsagePage,
+            Cloud2WirelessKingstonProtocol.TargetUsage,
+            Cloud2WirelessKingstonProtocol.ReportLength,
+            Cloud2WirelessKingstonProtocol.ReportLength,
+            Cloud2WirelessKingstonProtocol.ExpectedFeatureReportLength,
+            Cloud2WirelessKingstonProtocol.OutputReportId,
+            _session.DevicePath);
+
+    protected override bool TryOpenTransportLocked()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (!_transport.TryOpenDevice(
+                Cloud2WirelessKingstonProtocol.VendorId,
+                Cloud2WirelessKingstonProtocol.ProductId,
+                Cloud2WirelessKingstonProtocol.TargetUsagePage,
+                Cloud2WirelessKingstonProtocol.TargetUsage,
+                Cloud2WirelessKingstonProtocol.ReportLength,
+                Cloud2WirelessKingstonProtocol.ReportLength,
+                Cloud2WirelessKingstonProtocol.ExpectedFeatureReportLength,
+                Cloud2WirelessKingstonProtocol.OutputReportId,
+                out IKingstonHidDevice? device))
+        {
+            LogTraceInfo("Control interface not found or could not be opened.");
+            return false;
+        }
+
+        var created = new KingstonHidSession(
+            device,
+            TraceLogger,
+            TraceDeviceLabel,
+            _readSliceTimeout,
+            _writePacingDelay);
+        created.InputReportReceived += OnSessionInputReportReceived;
+        created.StreamFaulted += OnSessionStreamFaulted;
+        _session = created;
+        LogTraceInfo($"Opened control interface: {created.DevicePath}");
+        return true;
+    }
+
+    protected override IOException CreateTransportOpenFailedException() =>
+        new(
+            $"Kingston HyperX Cloud II Wireless HID receiver (VID 0x{Cloud2WirelessKingstonProtocol.VendorId:X4}, " +
+            $"PID 0x{Cloud2WirelessKingstonProtocol.ProductId:X4}, " +
+            $"Usage 0x{Cloud2WirelessKingstonProtocol.TargetUsagePage:X4}:0x{Cloud2WirelessKingstonProtocol.TargetUsage:X4}, " +
+            $"ReportLength {Cloud2WirelessKingstonProtocol.ReportLength}) was not found or could not be opened.");
+
+    protected override async Task CloseTransportCoreAsync()
+    {
+        KingstonHidSession? session = _session;
+        _session = null;
+
+        if (session is null)
         {
             return;
         }
 
-        _disposeCts.Cancel();
-        CancelWakeRefreshSafe();
+        session.InputReportReceived -= OnSessionInputReportReceived;
+        session.StreamFaulted -= OnSessionStreamFaulted;
+        await session.DisposeAsync().ConfigureAwait(false);
+    }
 
-        HeadsetConnectionState? stateChangeToRaise = null;
-        bool lockAcquired = false;
+    protected override void SubscribeDeviceWatcher(EventHandler handler) =>
+        _transport.DevicesChanged += handler;
+
+    protected override void UnsubscribeDeviceWatcher(EventHandler handler) =>
+        _transport.DevicesChanged -= handler;
+
+    protected override async Task<WirelessLinkProbeResult> ProbeWirelessLinkLockedAsync(CancellationToken cancellationToken)
+    {
+        _pendingConnectProbeDelta = default;
+        _lastProbeQueriedConnection = false;
+
+        KingstonHidSession session = _session!;
+        try
+        {
+            byte[] batteryReply = await session.QueryAsync(
+                Cloud2WirelessKingstonProtocol.BuildGetBattery(),
+                static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
+                    p.Span,
+                    Cloud2WirelessKingstonProtocol.SubcmdBattery),
+                QueryTimeout,
+                cancellationToken,
+                "Cloud2WirelessKingston.ProbeBattery").ConfigureAwait(false);
+
+            if (Cloud2WirelessKingstonProtocol.IsInvalidOrAsleepBatteryReport(batteryReply))
+            {
+                return new WirelessLinkProbeResult(false);
+            }
+
+            if (Cloud2WirelessKingstonProtocol.TryParseBatteryReport(batteryReply, out var reading))
+            {
+                (int? level, BatteryStatus? status, _) = RecordBatteryReading(reading);
+                var probeDelta = new TelemetryDelta(BatteryLevel: level, BatteryStatus: status);
+                _pendingConnectProbeDelta = probeDelta;
+                return new WirelessLinkProbeResult(true, () => RaiseTelemetryNotifications(probeDelta));
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or KingstonWriteRejectedException)
+        {
+            // Fall through to BB 01 connection probe.
+        }
+
+        _lastProbeQueriedConnection = true;
+        try
+        {
+            byte[] connReply = await session.QueryAsync(
+                Cloud2WirelessKingstonProtocol.BuildGetConnection(),
+                static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
+                    p.Span,
+                    Cloud2WirelessKingstonProtocol.SubcmdConnection),
+                QueryTimeout,
+                cancellationToken,
+                "Cloud2WirelessKingston.ProbeConnection").ConfigureAwait(false);
+
+            if (Cloud2WirelessKingstonProtocol.TryParseConnectionStatus(connReply, out var status))
+            {
+                if (status == Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Pairing)
+                {
+                    LogTraceInfo("Receiver reported Pairing mode (BB 01 02).");
+                    return new WirelessLinkProbeResult(false);
+                }
+
+                return new WirelessLinkProbeResult(status == Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Connected);
+            }
+        }
+        catch (Exception ex) when (ex is TimeoutException or KingstonWriteRejectedException)
+        {
+            // Non-fatal; treat headset as standby.
+        }
+
+        return new WirelessLinkProbeResult(false);
+    }
+
+    protected override async Task<Action?> QueryInitialTelemetryAfterConnectLockedAsync(
+        Action? probeNotification,
+        CancellationToken cancellationToken)
+    {
+        TelemetryDelta probeDelta = _pendingConnectProbeDelta;
+        _pendingConnectProbeDelta = default;
+
+        TelemetryDelta telemetryDelta = await QueryInitialTelemetryBestEffortAsync(
+            _session!,
+            includeBattery: false,
+            includeConnection: !_lastProbeQueriedConnection,
+            cancellationToken).ConfigureAwait(false);
+
+        TelemetryDelta merged = probeDelta.Merge(telemetryDelta);
+        return () => RaiseTelemetryNotifications(merged);
+    }
+
+    protected override async Task RefreshTelemetryAfterHotPlugReconnectAsync(CancellationToken cancellationToken)
+    {
+        KingstonHidSession? session = Volatile.Read(ref _session);
+        if (session is null)
+        {
+            return;
+        }
+
+        TelemetryDelta delta = await QueryInitialTelemetryBestEffortAsync(
+            session,
+            includeBattery: false,
+            includeConnection: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!cancellationToken.IsCancellationRequested && !IsDisposed)
+        {
+            RaiseTelemetryNotifications(delta);
+        }
+    }
+
+    protected override async Task RefreshTelemetryAfterWakeCoreAsync(CancellationToken cancellationToken)
+    {
+        KingstonHidSession? session = Volatile.Read(ref _session);
+        if (session is null)
+        {
+            return;
+        }
+
+        TelemetryDelta delta = await QueryInitialTelemetryBestEffortAsync(
+            session,
+            includeBattery: true,
+            includeConnection: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!cancellationToken.IsCancellationRequested && !IsDisposed)
+        {
+            RaiseTelemetryNotifications(delta);
+        }
+    }
+
+    protected override async Task PollTelemetryCoreAsync(CancellationToken cancellationToken)
+    {
+        KingstonHidSession? session = Volatile.Read(ref _session);
+        if (session is null)
+        {
+            return;
+        }
 
         try
         {
-            await _lifecycleLock.WaitAsync().ConfigureAwait(false);
-            lockAcquired = true;
+            byte[] reply = await session.QueryAsync(
+                Cloud2WirelessKingstonProtocol.BuildGetBattery(),
+                static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
+                    p.Span,
+                    Cloud2WirelessKingstonProtocol.SubcmdBattery),
+                QueryTimeout,
+                cancellationToken,
+                "Cloud2WirelessKingston.PollBattery").ConfigureAwait(false);
 
-            _shouldStayConnected = false;
-            UnsubscribeWatcherLocked();
-            CancelWakeRefreshSafe();
-            StopPollTimer();
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            ResetTelemetryOnStandbyOrDisconnect();
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-            _traceLogger?.LogInfo(DeviceLabel, "Disposed.");
-        }
-        catch (ObjectDisposedException)
-        {
-            // Concurrent disposal already completed.
-        }
-        finally
-        {
-            if (lockAcquired)
+            if (Cloud2WirelessKingstonProtocol.IsInvalidOrAsleepBatteryReport(reply))
             {
-                _lifecycleLock.Release();
+                await TransitionToStandbyAsync().ConfigureAwait(false);
+                return;
             }
 
-            _disposeCts.Dispose();
-            _lifecycleLock.Dispose();
-            RaiseConnectionNotifications(stateChangeToRaise);
+            if (Cloud2WirelessKingstonProtocol.TryParseBatteryReport(reply, out var reading))
+            {
+                (int? level, BatteryStatus? status, _) = RecordBatteryReading(reading);
+                RaiseTelemetryNotifications(new TelemetryDelta(BatteryLevel: level, BatteryStatus: status));
+            }
+
+            try
+            {
+                byte[] chgReply = await session.QueryAsync(
+                    Cloud2WirelessKingstonProtocol.BuildGetCharging(),
+                    static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
+                        p.Span,
+                        Cloud2WirelessKingstonProtocol.SubcmdCharging),
+                    QueryTimeout,
+                    cancellationToken,
+                    "Cloud2WirelessKingston.PollCharging").ConfigureAwait(false);
+
+                if (Cloud2WirelessKingstonProtocol.TryParseChargingReport(chgReply, out var chargingState))
+                {
+                    BatteryStatus? chgStatus = RecordChargingState(chargingState);
+                    RaiseTelemetryNotifications(new TelemetryDelta(BatteryStatus: chgStatus));
+                }
+            }
+            catch (Exception ex) when (ex is KingstonWriteRejectedException or TimeoutException)
+            {
+                // Non-fatal charging poll miss.
+            }
         }
+        catch (KingstonWriteRejectedException)
+        {
+            // Non-fatal Error 31; keep connection alive.
+        }
+    }
+
+    protected override void ResetWirelessTelemetryLocked()
+    {
+        _lastBatteryVoltageMv = null;
+        _consecutiveTransientZeroCount = 0;
+        _lastChargingState = null;
+        _lastAutoPowerOffMinutes = null;
+        _firmwareVersion = null;
+        _pendingConnectProbeDelta = default;
+
+        Interlocked.Exchange(ref _sidetoneEnabled, -1);
+        Interlocked.Exchange(ref _hardwareMicMuted, -1);
+        Interlocked.Exchange(ref _hardwareSurroundEnabled, -1);
     }
 
     private KingstonHidSession EnsureConnectedSession()
     {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ThrowIfDisposed();
 
         KingstonHidSession? session = Volatile.Read(ref _session);
         if (session is null || ConnectionState != HeadsetConnectionState.Connected)
@@ -657,77 +714,6 @@ public sealed class Cloud2WirelessKingstonDriver
         }
 
         return session;
-    }
-
-    private async Task<(bool Linked, bool QueriedConnection, TelemetryDelta Delta)> ProbeLinkAsync(
-        KingstonHidSession session,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            byte[] batteryReply = await session.QueryAsync(
-                Cloud2WirelessKingstonProtocol.BuildGetBattery(),
-                static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
-                    p.Span,
-                    Cloud2WirelessKingstonProtocol.SubcmdBattery),
-                _queryTimeout,
-                cancellationToken,
-                "Cloud2WirelessKingston.ProbeBattery").ConfigureAwait(false);
-
-            if (Cloud2WirelessKingstonProtocol.IsInvalidOrAsleepBatteryReport(batteryReply))
-            {
-                return (false, false, default);
-            }
-
-            if (Cloud2WirelessKingstonProtocol.TryParseBatteryReport(batteryReply, out var reading))
-            {
-                (int? level, BatteryStatus? status, _) = RecordBatteryReading(reading);
-                return (true, false, new TelemetryDelta(BatteryLevel: level, BatteryStatus: status));
-            }
-        }
-        catch (Exception ex) when (ex is TimeoutException or KingstonWriteRejectedException)
-        {
-            // Fall through to BB 01 connection probe.
-        }
-        catch (IOException)
-        {
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            throw;
-        }
-
-        try
-        {
-            byte[] connReply = await session.QueryAsync(
-                Cloud2WirelessKingstonProtocol.BuildGetConnection(),
-                static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
-                    p.Span,
-                    Cloud2WirelessKingstonProtocol.SubcmdConnection),
-                _queryTimeout,
-                cancellationToken,
-                "Cloud2WirelessKingston.ProbeConnection").ConfigureAwait(false);
-
-            if (Cloud2WirelessKingstonProtocol.TryParseConnectionStatus(connReply, out var status))
-            {
-                if (status == Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Pairing)
-                {
-                    _traceLogger?.LogInfo(DeviceLabel, "Receiver reported Pairing mode (BB 01 02).");
-                    return (false, true, default);
-                }
-
-                return (status == Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Connected, true, default);
-            }
-        }
-        catch (Exception ex) when (ex is TimeoutException or KingstonWriteRejectedException)
-        {
-            // Non-fatal; treat headset as standby.
-        }
-        catch (IOException)
-        {
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            throw;
-        }
-
-        return (false, true, default);
     }
 
     /// <summary>
@@ -754,7 +740,7 @@ public sealed class Cloud2WirelessKingstonDriver
                     static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                         p.Span,
                         Cloud2WirelessKingstonProtocol.SubcmdBattery),
-                    _queryTimeout,
+                    QueryTimeout,
                     cancellationToken,
                     "Cloud2WirelessKingston.GetBattery").ConfigureAwait(false);
 
@@ -778,7 +764,7 @@ public sealed class Cloud2WirelessKingstonDriver
                 static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     p.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdCharging),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetCharging").ConfigureAwait(false);
 
@@ -803,14 +789,14 @@ public sealed class Cloud2WirelessKingstonDriver
                     static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                         p.Span,
                         Cloud2WirelessKingstonProtocol.SubcmdConnection),
-                    _queryTimeout,
+                    QueryTimeout,
                     cancellationToken,
                     "Cloud2WirelessKingston.GetConnection").ConfigureAwait(false);
 
                 if (Cloud2WirelessKingstonProtocol.TryParseConnectionStatus(connReply, out var connStatus) &&
                     connStatus == Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Pairing)
                 {
-                    _traceLogger?.LogInfo(DeviceLabel, "Receiver reported Pairing mode (BB 01 02).");
+                    LogTraceInfo("Receiver reported Pairing mode (BB 01 02).");
                 }
             }
             catch (Exception ex) when (ex is KingstonWriteRejectedException or TimeoutException or IOException or ObjectDisposedException or OperationCanceledException)
@@ -827,13 +813,13 @@ public sealed class Cloud2WirelessKingstonDriver
                 static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     p.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdGetAutoPowerOff),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetAutoPowerOff").ConfigureAwait(false);
 
             if (Cloud2WirelessKingstonProtocol.TryParseAutoPowerOffReport(autoOffReply, out int minutes))
             {
-                lock (_telemetryGate)
+                lock (TelemetryGate)
                 {
                     _lastAutoPowerOffMinutes = minutes;
                 }
@@ -852,18 +838,18 @@ public sealed class Cloud2WirelessKingstonDriver
                 static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
                     p.Span,
                     Cloud2WirelessKingstonProtocol.SubcmdFirmwareVersion),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetFirmwareVersion").ConfigureAwait(false);
 
             if (Cloud2WirelessKingstonProtocol.TryParseFirmwareVersionReport(fwReply, out string version))
             {
-                lock (_telemetryGate)
+                lock (TelemetryGate)
                 {
                     _firmwareVersion = version;
                 }
 
-                _traceLogger?.LogInfo(DeviceLabel, $"Firmware version: {version}");
+                LogTraceInfo($"Firmware version: {version}");
             }
         }
         catch (Exception ex) when (ex is KingstonWriteRejectedException or TimeoutException or IOException or ObjectDisposedException or OperationCanceledException)
@@ -877,7 +863,7 @@ public sealed class Cloud2WirelessKingstonDriver
             byte[] dspReply = await session.QueryAsync(
                 Cloud2WirelessKingstonProtocol.BuildGetDspStatus(),
                 static p => Cloud2WirelessKingstonProtocol.IsBitmaskStatusReport(p.Span),
-                _queryTimeout,
+                QueryTimeout,
                 cancellationToken,
                 "Cloud2WirelessKingston.GetDspStatus").ConfigureAwait(false);
 
@@ -916,51 +902,29 @@ public sealed class Cloud2WirelessKingstonDriver
                 switch (parsed.ConnectionStatus)
                 {
                     case Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Connected:
-                        if (ConnectionState != HeadsetConnectionState.Connected)
-                        {
-                            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Connected);
-                            StartPollTimer();
-                        }
-
+                        stateChangeToRaise = EnsureConnectedFromUnsolicitedEvent(out _);
                         shouldRefreshOnWake = true;
                         break;
 
                     case Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Pairing:
-                        _traceLogger?.LogInfo(DeviceLabel, "Headset receiver reported Pairing mode (BB 01 02).");
-                        CancelWakeRefreshSafe();
-                        StopPollTimer();
-                        ResetTelemetryOnStandbyOrDisconnect();
-                        stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Standby);
+                        LogTraceInfo("Headset receiver reported Pairing mode (BB 01 02).");
+                        stateChangeToRaise = TransitionToStandbyFromUnsolicitedEvent();
                         break;
 
                     case Cloud2WirelessKingstonProtocol.KingstonConnectionStatus.Standby:
-                        CancelWakeRefreshSafe();
-                        StopPollTimer();
-                        ResetTelemetryOnStandbyOrDisconnect();
-                        stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Standby);
+                        stateChangeToRaise = TransitionToStandbyFromUnsolicitedEvent();
                         break;
                 }
                 break;
 
             case Cloud2WirelessKingstonProtocol.KingstonReportKind.Battery:
-                if (ConnectionState != HeadsetConnectionState.Connected)
-                {
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Connected);
-                    StartPollTimer();
-                }
-
+                stateChangeToRaise = EnsureConnectedFromUnsolicitedEvent(out _);
                 (int? level, BatteryStatus? status, _) = RecordBatteryReading(parsed.Battery);
                 delta = new TelemetryDelta(BatteryLevel: level, BatteryStatus: status);
                 break;
 
             case Cloud2WirelessKingstonProtocol.KingstonReportKind.Charging:
-                if (ConnectionState != HeadsetConnectionState.Connected)
-                {
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Connected);
-                    StartPollTimer();
-                    shouldRefreshOnWake = true;
-                }
-
+                stateChangeToRaise = EnsureConnectedFromUnsolicitedEvent(out shouldRefreshOnWake);
                 delta = new TelemetryDelta(BatteryStatus: RecordChargingState(parsed.ChargingState));
                 break;
 
@@ -973,7 +937,7 @@ public sealed class Cloud2WirelessKingstonDriver
                 break;
 
             case Cloud2WirelessKingstonProtocol.KingstonReportKind.AutoPowerOff:
-                lock (_telemetryGate)
+                lock (TelemetryGate)
                 {
                     _lastAutoPowerOffMinutes = parsed.IntValue;
                 }
@@ -982,7 +946,7 @@ public sealed class Cloud2WirelessKingstonDriver
             case Cloud2WirelessKingstonProtocol.KingstonReportKind.FirmwareVersion:
                 if (!string.IsNullOrEmpty(parsed.FirmwareVersion))
                 {
-                    lock (_telemetryGate)
+                    lock (TelemetryGate)
                     {
                         _firmwareVersion = parsed.FirmwareVersion;
                     }
@@ -1008,464 +972,6 @@ public sealed class Cloud2WirelessKingstonDriver
         Sidetone: RecordTriState(ref _sidetoneEnabled, bitmask.SidetoneEnabled),
         Surround: RecordTriState(ref _hardwareSurroundEnabled, bitmask.Surround71Enabled));
 
-    private void ScheduleWakeTelemetryRefresh()
-    {
-        CancellationTokenSource cts;
-        lock (_telemetryGate)
-        {
-            if (IsDisposed)
-            {
-                return;
-            }
-
-            _wakeRefreshCts?.Cancel();
-            _wakeRefreshCts?.Dispose();
-            cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-            _wakeRefreshCts = cts;
-            Volatile.Write(ref _wakeRefreshPending, 1);
-        }
-
-        _ = Task.Run(() => RefreshTelemetryAfterWakeAsync(cts));
-    }
-
-    private void CancelWakeRefreshSafe()
-    {
-        Volatile.Write(ref _wakeRefreshPending, 0);
-        lock (_telemetryGate)
-        {
-            _wakeRefreshCts?.Cancel();
-            _wakeRefreshCts?.Dispose();
-            _wakeRefreshCts = null;
-        }
-    }
-
-    private async Task RefreshTelemetryAfterWakeAsync(CancellationTokenSource cts)
-    {
-        CancellationToken cancellationToken = cts.Token;
-        try
-        {
-            if (_wakeRefreshDelay > TimeSpan.Zero)
-            {
-                await Task.Delay(_wakeRefreshDelay, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
-        {
-            return;
-        }
-
-        lock (_telemetryGate)
-        {
-            if (ReferenceEquals(_wakeRefreshCts, cts))
-            {
-                Volatile.Write(ref _wakeRefreshPending, 0);
-            }
-            else
-            {
-                return;
-            }
-        }
-
-        KingstonHidSession? session = Volatile.Read(ref _session);
-        if (IsDisposed || cancellationToken.IsCancellationRequested || session is null || ConnectionState != HeadsetConnectionState.Connected)
-        {
-            return;
-        }
-
-        TelemetryDelta delta = await QueryInitialTelemetryBestEffortAsync(
-            session,
-            includeBattery: true,
-            includeConnection: true,
-            cancellationToken).ConfigureAwait(false);
-
-        if (!cancellationToken.IsCancellationRequested && !IsDisposed)
-        {
-            RaiseTelemetryNotifications(delta);
-        }
-    }
-
-    private async Task TransitionToStandbyAsync()
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        HeadsetConnectionState? stateChangeToRaise = null;
-        bool lockAcquired = false;
-
-        try
-        {
-            await _lifecycleLock.WaitAsync().ConfigureAwait(false);
-            lockAcquired = true;
-
-            if (IsDisposed || Volatile.Read(ref _session) is null)
-            {
-                return;
-            }
-
-            CancelWakeRefreshSafe();
-            StopPollTimer();
-            ResetTelemetryOnStandbyOrDisconnect();
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Standby);
-        }
-        catch (ObjectDisposedException)
-        {
-            // Concurrent disposal already tore down the driver.
-        }
-        finally
-        {
-            if (lockAcquired)
-            {
-                _lifecycleLock.Release();
-            }
-
-            RaiseConnectionNotifications(stateChangeToRaise);
-        }
-    }
-
-    private async Task HandleTransportIoFailureAsync()
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        HeadsetConnectionState? stateChangeToRaise = null;
-        bool lockAcquired = false;
-
-        try
-        {
-            await _lifecycleLock.WaitAsync().ConfigureAwait(false);
-            lockAcquired = true;
-
-            if (IsDisposed)
-            {
-                return;
-            }
-
-            CancelWakeRefreshSafe();
-            StopPollTimer();
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            ResetTelemetryOnStandbyOrDisconnect();
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-            _traceLogger?.LogInfo(DeviceLabel, "Transport faulted; transitioned to Disconnected.");
-        }
-        catch (ObjectDisposedException)
-        {
-            // Concurrent disposal already tore down the driver.
-        }
-        finally
-        {
-            if (lockAcquired)
-            {
-                _lifecycleLock.Release();
-            }
-
-            RaiseConnectionNotifications(stateChangeToRaise);
-        }
-    }
-
-    private void OnSessionStreamFaulted(object? sender, Exception ex)
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        _ = Task.Run(HandleTransportIoFailureAsync);
-    }
-
-    private void OnTransportDevicesChanged(object? sender, EventArgs e)
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        _ = Task.Run(() => HandleDeviceListChangedAsync(_disposeCts.Token));
-    }
-
-    private async Task HandleDeviceListChangedAsync(CancellationToken cancellationToken)
-    {
-        HeadsetConnectionState? stateChangeToRaise = null;
-        bool lockAcquired = false;
-        bool shouldRefreshOnConnect = false;
-        KingstonHidSession? connectedSession = null;
-        TelemetryDelta initialDelta = default;
-
-        try
-        {
-            await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            lockAcquired = true;
-
-            if (IsDisposed || !_shouldStayConnected)
-            {
-                return;
-            }
-
-            if (_session is not null)
-            {
-                bool stillPresent = _transport.IsDevicePresent(
-                    Cloud2WirelessKingstonProtocol.VendorId,
-                    Cloud2WirelessKingstonProtocol.ProductId,
-                    Cloud2WirelessKingstonProtocol.TargetUsagePage,
-                    Cloud2WirelessKingstonProtocol.TargetUsage,
-                    Cloud2WirelessKingstonProtocol.ReportLength,
-                    Cloud2WirelessKingstonProtocol.ReportLength,
-                    Cloud2WirelessKingstonProtocol.ExpectedFeatureReportLength,
-                    Cloud2WirelessKingstonProtocol.OutputReportId,
-                    _session.DevicePath);
-
-                if (!stillPresent)
-                {
-                    CancelWakeRefreshSafe();
-                    StopPollTimer();
-                    await CloseSessionLockedAsync().ConfigureAwait(false);
-                    ResetTelemetryOnStandbyOrDisconnect();
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-                    _traceLogger?.LogInfo(DeviceLabel, "Device removed; transitioned to Disconnected.");
-                }
-            }
-            else if (TryOpenSession(out KingstonHidSession? reconnectedSession))
-            {
-                _session = reconnectedSession;
-                _traceLogger?.LogInfo(DeviceLabel, $"Device re-attached: {reconnectedSession.DevicePath}");
-
-                (bool linked, bool queriedConnection, TelemetryDelta probeDelta) =
-                    await ProbeLinkAsync(reconnectedSession, cancellationToken).ConfigureAwait(false);
-                initialDelta = probeDelta;
-
-                if (linked)
-                {
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Connected);
-                    StartPollTimer();
-                    shouldRefreshOnConnect = true;
-                    connectedSession = reconnectedSession;
-                    _ = queriedConnection;
-                }
-                else
-                {
-                    StopPollTimer();
-                    ResetTelemetryOnStandbyOrDisconnect();
-                    stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Standby);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
-        {
-            // Driver is being disposed.
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            StopPollTimer();
-            await CloseSessionLockedAsync().ConfigureAwait(false);
-            ResetTelemetryOnStandbyOrDisconnect();
-            stateChangeToRaise = UpdateConnectionState(HeadsetConnectionState.Disconnected);
-        }
-        finally
-        {
-            if (lockAcquired)
-            {
-                _lifecycleLock.Release();
-            }
-
-            RaiseConnectionNotifications(stateChangeToRaise);
-            RaiseTelemetryNotifications(initialDelta);
-        }
-
-        if (shouldRefreshOnConnect && connectedSession is not null && !IsDisposed)
-        {
-            TelemetryDelta delta = await QueryInitialTelemetryBestEffortAsync(
-                connectedSession,
-                includeBattery: false,
-                includeConnection: true,
-                cancellationToken).ConfigureAwait(false);
-            RaiseTelemetryNotifications(delta);
-        }
-    }
-
-    private bool TryOpenSession([NotNullWhen(true)] out KingstonHidSession? session)
-    {
-        if (_transport.TryOpenDevice(
-                Cloud2WirelessKingstonProtocol.VendorId,
-                Cloud2WirelessKingstonProtocol.ProductId,
-                Cloud2WirelessKingstonProtocol.TargetUsagePage,
-                Cloud2WirelessKingstonProtocol.TargetUsage,
-                Cloud2WirelessKingstonProtocol.ReportLength,
-                Cloud2WirelessKingstonProtocol.ReportLength,
-                Cloud2WirelessKingstonProtocol.ExpectedFeatureReportLength,
-                Cloud2WirelessKingstonProtocol.OutputReportId,
-                out IKingstonHidDevice? device))
-        {
-            var created = new KingstonHidSession(
-                device,
-                _traceLogger,
-                DeviceLabel,
-                _readSliceTimeout,
-                _writePacingDelay);
-            created.InputReportReceived += OnSessionInputReportReceived;
-            created.StreamFaulted += OnSessionStreamFaulted;
-            session = created;
-            return true;
-        }
-
-        session = null;
-        return false;
-    }
-
-    private async Task CloseSessionLockedAsync()
-    {
-        KingstonHidSession? session = _session;
-        _session = null;
-
-        if (session is null)
-        {
-            return;
-        }
-
-        session.InputReportReceived -= OnSessionInputReportReceived;
-        session.StreamFaulted -= OnSessionStreamFaulted;
-        await session.DisposeAsync().ConfigureAwait(false);
-    }
-
-    private void EnsureWatcherSubscribedLocked()
-    {
-        if (!_watcherSubscribed)
-        {
-            _transport.DevicesChanged += OnTransportDevicesChanged;
-            _watcherSubscribed = true;
-        }
-    }
-
-    private void UnsubscribeWatcherLocked()
-    {
-        if (_watcherSubscribed)
-        {
-            _transport.DevicesChanged -= OnTransportDevicesChanged;
-            _watcherSubscribed = false;
-        }
-    }
-
-    private void StartPollTimer()
-    {
-        if (_fallbackPollInterval <= TimeSpan.Zero || _fallbackPollInterval == Timeout.InfiniteTimeSpan)
-        {
-            return;
-        }
-
-        lock (_telemetryGate)
-        {
-            if (IsDisposed)
-            {
-                return;
-            }
-
-            Timer pollTimer = _pollTimer ??= new Timer(OnFallbackPollTimerTick, null, _fallbackPollInterval, _fallbackPollInterval);
-            pollTimer.Change(_fallbackPollInterval, _fallbackPollInterval);
-        }
-    }
-
-    private void StopPollTimer()
-    {
-        lock (_telemetryGate)
-        {
-            _pollTimer?.Dispose();
-            _pollTimer = null;
-        }
-    }
-
-    private void OnFallbackPollTimerTick(object? state)
-    {
-        if (IsDisposed || ConnectionState != HeadsetConnectionState.Connected || Volatile.Read(ref _wakeRefreshPending) != 0)
-        {
-            return;
-        }
-
-        if (Interlocked.Exchange(ref _pollInFlight, 1) != 0)
-        {
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                KingstonHidSession? session = Volatile.Read(ref _session);
-                if (IsDisposed || session is null || ConnectionState != HeadsetConnectionState.Connected)
-                {
-                    return;
-                }
-
-                byte[] reply = await session.QueryAsync(
-                    Cloud2WirelessKingstonProtocol.BuildGetBattery(),
-                    static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
-                        p.Span,
-                        Cloud2WirelessKingstonProtocol.SubcmdBattery),
-                    _queryTimeout,
-                    _disposeCts.Token,
-                    "Cloud2WirelessKingston.PollBattery").ConfigureAwait(false);
-
-                if (Cloud2WirelessKingstonProtocol.IsInvalidOrAsleepBatteryReport(reply))
-                {
-                    await TransitionToStandbyAsync().ConfigureAwait(false);
-                    return;
-                }
-
-                if (Cloud2WirelessKingstonProtocol.TryParseBatteryReport(reply, out var reading))
-                {
-                    (int? level, BatteryStatus? status, _) = RecordBatteryReading(reading);
-                    RaiseTelemetryNotifications(new TelemetryDelta(BatteryLevel: level, BatteryStatus: status));
-                }
-
-                try
-                {
-                    byte[] chgReply = await session.QueryAsync(
-                        Cloud2WirelessKingstonProtocol.BuildGetCharging(),
-                        static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(
-                            p.Span,
-                            Cloud2WirelessKingstonProtocol.SubcmdCharging),
-                        _queryTimeout,
-                        _disposeCts.Token,
-                        "Cloud2WirelessKingston.PollCharging").ConfigureAwait(false);
-
-                    if (Cloud2WirelessKingstonProtocol.TryParseChargingReport(chgReply, out var chargingState))
-                    {
-                        BatteryStatus? chgStatus = RecordChargingState(chargingState);
-                        RaiseTelemetryNotifications(new TelemetryDelta(BatteryStatus: chgStatus));
-                    }
-                }
-                catch (Exception ex) when (ex is KingstonWriteRejectedException or TimeoutException)
-                {
-                    // Non-fatal charging poll miss.
-                }
-            }
-            catch (KingstonWriteRejectedException)
-            {
-                // Non-fatal Error 31; keep connection alive.
-            }
-            catch (TimeoutException)
-            {
-                if (Volatile.Read(ref _wakeRefreshPending) == 0)
-                {
-                    await TransitionToStandbyAsync().ConfigureAwait(false);
-                }
-            }
-            catch (IOException)
-            {
-                await HandleTransportIoFailureAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
-            {
-                // Ignore shutdown races.
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _pollInFlight, 0);
-            }
-        });
-    }
-
     private (int? Level, BatteryStatus? Status, bool Accepted) RecordBatteryReading(
         Cloud2WirelessKingstonProtocol.KingstonBatteryReading reading)
     {
@@ -1474,7 +980,7 @@ public sealed class Cloud2WirelessKingstonDriver
             return (null, null, false);
         }
 
-        lock (_telemetryGate)
+        lock (TelemetryGate)
         {
             _lastBatteryVoltageMv = reading.VoltageMv;
 
@@ -1483,8 +989,7 @@ public sealed class Cloud2WirelessKingstonDriver
                 _consecutiveTransientZeroCount++;
                 if (_consecutiveTransientZeroCount < TransientZeroDebounceCount)
                 {
-                    _traceLogger?.LogInfo(
-                        DeviceLabel,
+                    LogTraceInfo(
                         $"Debounced transient 0% battery reading ({reading.VoltageMv} mV, count {_consecutiveTransientZeroCount}/{TransientZeroDebounceCount}).");
                     return (null, null, false);
                 }
@@ -1494,90 +999,19 @@ public sealed class Cloud2WirelessKingstonDriver
                 _consecutiveTransientZeroCount = 0;
             }
 
-            int clamped = Math.Clamp(reading.Percent, 0, 100);
-            bool changed = _lastBatteryPercent != clamped;
-            _lastBatteryPercent = clamped;
-            if (!changed)
-            {
-                return (null, null, true);
-            }
-
-            return (clamped, new BatteryStatus(clamped, _lastIsCharging ?? false), true);
+            (int? level, BatteryStatus? status) = RecordBatteryLevelLocked(reading.Percent);
+            return (level, status, true);
         }
     }
 
     private BatteryStatus? RecordChargingState(Cloud2WirelessKingstonProtocol.KingstonChargingState state)
     {
         bool isCharging = Cloud2WirelessKingstonProtocol.IsActivelyCharging(state);
-        lock (_telemetryGate)
+        lock (TelemetryGate)
         {
             _lastChargingState = state;
-            bool changed = !_lastIsCharging.HasValue || _lastIsCharging.Value != isCharging;
-            _lastIsCharging = isCharging;
-            if (!changed || _lastBatteryPercent < 0)
-            {
-                return null;
-            }
-
-            return new BatteryStatus(_lastBatteryPercent, isCharging);
+            return RecordChargingFlagLocked(isCharging);
         }
-    }
-
-    private int ReadCachedBatteryPercent()
-    {
-        lock (_telemetryGate)
-        {
-            return _lastBatteryPercent;
-        }
-    }
-
-    private static bool? ReadTriState(ref int field) => Volatile.Read(ref field) switch
-    {
-        1 => true,
-        0 => false,
-        _ => null,
-    };
-
-    private static bool? RecordTriState(ref int field, bool value)
-    {
-        int next = value ? 1 : 0;
-        int prev = Interlocked.Exchange(ref field, next);
-        return prev != next ? value : null;
-    }
-
-    private void ResetTelemetryOnStandbyOrDisconnect()
-    {
-        lock (_telemetryGate)
-        {
-            _lastBatteryPercent = -1;
-            _lastBatteryVoltageMv = null;
-            _consecutiveTransientZeroCount = 0;
-            _lastChargingState = null;
-            _lastIsCharging = null;
-            _lastAutoPowerOffMinutes = null;
-            _firmwareVersion = null;
-        }
-
-        Interlocked.Exchange(ref _sidetoneEnabled, -1);
-        Interlocked.Exchange(ref _hardwareMicMuted, -1);
-        Interlocked.Exchange(ref _hardwareSurroundEnabled, -1);
-    }
-
-    private HeadsetConnectionState? UpdateConnectionState(HeadsetConnectionState nextState)
-    {
-        int prev = Interlocked.Exchange(ref _connectionState, (int)nextState);
-        return prev != (int)nextState ? nextState : null;
-    }
-
-    private void RaiseConnectionNotifications(HeadsetConnectionState? newState)
-    {
-        if (!newState.HasValue)
-        {
-            return;
-        }
-
-        ConnectionChanged?.Invoke(this, newState.Value == HeadsetConnectionState.Connected);
-        ConnectionStateChanged?.Invoke(this, newState.Value);
     }
 
     private void RaiseTelemetryNotifications(TelemetryDelta delta)

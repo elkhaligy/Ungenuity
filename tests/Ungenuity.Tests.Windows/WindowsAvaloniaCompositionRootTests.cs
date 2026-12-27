@@ -1,4 +1,3 @@
-using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using Ungenuity.App.Avalonia.Services;
 using Ungenuity.Audio.Windows.Diagnostics;
@@ -40,11 +39,7 @@ public sealed class WindowsAvaloniaCompositionRootTests : IDisposable
             forceFallbackPlatform: false);
 
         var wiredDriver = Assert.IsType<Cloud3WiredDriver>(provider.GetRequiredService<IHeadsetDriver>());
-        PropertyInfo? traceLoggerProperty = typeof(Cloud3WiredDriver).GetProperty(
-            "TraceLogger",
-            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        Assert.NotNull(traceLoggerProperty);
-        Assert.Same(provider.GetRequiredService<IHidTraceLogger>(), traceLoggerProperty.GetValue(wiredDriver));
+        Assert.Same(provider.GetRequiredService<IHidTraceLogger>(), wiredDriver.TraceLogger);
         Assert.IsType<EqualizerApoConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
         Assert.IsType<WindowsAudioEndpointService>(provider.GetRequiredService<IAudioEndpointService>());
         Assert.IsType<WindowsRawInputShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
