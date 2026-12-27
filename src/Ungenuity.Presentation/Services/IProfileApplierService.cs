@@ -6,8 +6,9 @@ namespace Ungenuity.Presentation.Services;
 public sealed record DspApplyResult(
     bool Succeeded,
     string? ErrorMessage = null,
-    bool IsApoMissing = false,
-    string? RequiredFeatureName = null);
+    bool IsDspBackendMissing = false,
+    string? RequiredFeatureName = null,
+    string? DspBackendName = null);
 
 public sealed record HardwareApplyResult(bool Succeeded, string? ErrorMessage = null);
 
@@ -17,14 +18,17 @@ public sealed record ProfileApplyResult(
     SpatialSwitchResult? SpatialResult,
     bool HardwareSucceeded,
     string? HardwareError,
-    bool IsApoMissing = false,
-    string? RequiredApoFeatureName = null);
+    bool IsDspBackendMissing = false,
+    string? RequiredDspFeatureName = null,
+    string? DspBackendName = null);
 
 public interface IProfileApplierService
 {
     void SetAudioTarget(HeadsetAudioTarget audioTarget);
 
     void SetResolvedEndpoints(AudioEndpointInfo? playbackEndpoint, AudioEndpointInfo? captureEndpoint);
+
+    Task<IReadOnlyList<SpatialMode>> GetAvailableSpatialModesAsync(CancellationToken cancellationToken = default);
 
     Task<ProfileApplyResult> ApplyProfileAsync(
         UserProfile profile,

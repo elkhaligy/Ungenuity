@@ -3,9 +3,9 @@ using Ungenuity.Core.Capabilities;
 namespace Ungenuity.Core.Models;
 
 /// <summary>
-/// Pure policy helper determining whether Equalizer APO is required for a given profile and driver capability set.
+/// Pure policy helper determining whether a software DSP backend is required for a given profile and driver capability set.
 /// </summary>
-public static class ApoRequirementPolicy
+public static class DspRequirementPolicy
 {
     public const double ZeroEpsilon = 1e-6;
 
@@ -65,7 +65,7 @@ public static class ApoRequirementPolicy
     public static bool IsHeSuViRequired(SpatialMode spatialMode) =>
         spatialMode == SpatialMode.HeSuVi;
 
-    public static bool IsPlaybackApoRequired(
+    public static bool IsPlaybackDspRequired(
         EqProfile eqProfile,
         SpatialMode spatialMode,
         bool eqBypassed,
@@ -74,7 +74,7 @@ public static class ApoRequirementPolicy
         IsSoftwareEqRequired(eqProfile, eqBypassed, hardwareEqEnabled, driverCapabilities) ||
         IsHeSuViRequired(spatialMode);
 
-    public static bool IsApoRequired(
+    public static bool IsDspRequired(
         UserProfile profile,
         HeadsetCapabilities driverCapabilities,
         bool? eqBypassedOverride = null)
@@ -89,7 +89,7 @@ public static class ApoRequirementPolicy
                IsHeSuViRequired(profile.SpatialMode);
     }
 
-    public static string? DescribeRequiredApoFeature(
+    public static string? DescribeRequiredDspFeature(
         UserProfile profile,
         HeadsetCapabilities driverCapabilities,
         bool? eqBypassedOverride = null)

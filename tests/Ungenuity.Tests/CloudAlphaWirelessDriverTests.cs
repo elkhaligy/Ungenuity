@@ -396,12 +396,12 @@ public sealed class CloudAlphaWirelessDriverTests
         await WaitUntilAsync(() => vm.Microphone.IsBoomMicAttached == true);
         Assert.Equal("Attached", vm.Microphone.BoomMicStatusLabel);
 
-        // SupportsHardwareEq == false; flat profile tolerates missing APO, non-flat requires APO
+        // SupportsHardwareEq == false; flat profile tolerates missing DSP backend, non-flat requires DSP backend
         Assert.False(vm.DeviceDiagnostics.SupportsHardwareEq);
-        Assert.False(vm.ShowSoftwareEqApoNotice);
+        Assert.False(vm.ShowSoftwareEqDspNotice);
         Assert.Equal(0, dsp.WriteCallCount);
         vm.AudioEq.Bands[0].GainDb = 3.0;
-        Assert.True(vm.ShowSoftwareEqApoNotice);
+        Assert.True(vm.ShowSoftwareEqDspNotice);
     }
 
     private static FakeInterruptStream CreateAlphaStream()
@@ -623,7 +623,7 @@ public sealed class CloudAlphaWirelessDriverTests
 
     private sealed class StubPrereqs(bool apoInstalled) : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(apoInstalled, apoInstalled ? @"C:\APO" : null, apoInstalled, apoInstalled, null, false, null, []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", apoInstalled, apoInstalled ? @"C:\APO" : null, apoInstalled, apoInstalled, null, false, null, []);
     }
 
     private sealed class StubDspWriter : IDspConfigWriter

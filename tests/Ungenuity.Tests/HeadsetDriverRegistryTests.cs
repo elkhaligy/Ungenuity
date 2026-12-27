@@ -178,6 +178,36 @@ public sealed class HeadsetDriverRegistryTests
         Assert.Equal(HeadsetAudioTarget.Cloud2WirelessKingston, driver.AudioTarget);
     }
 
+    [Fact]
+    public async Task CreateDefault_EveryRegisteredDriverAudioTargetMatchesItsExactVidAndPids()
+    {
+        var registry = HeadsetDriverRegistry.CreateDefault();
+        Assert.NotEmpty(registry.RegisteredDescriptors);
+
+        foreach (HeadsetDriverDescriptor descriptor in registry.RegisteredDescriptors)
+        {
+            await using IHeadsetDriver driver = descriptor.Factory();
+            HeadsetAudioTarget target = driver.AudioTarget;
+
+            Assert.Equal(descriptor.VendorId, target.VendorId);
+            Assert.Contains(descriptor.ProductId, target.ProductIds);
+            Assert.True(
+                target.MatchesUsbDevice(descriptor.VendorId, descriptor.ProductId),
+                $"AudioTarget for '{descriptor.ModelName}' must match VID 0x{descriptor.VendorId:X4} PID 0x{descriptor.ProductId:X4}.");
+        }
+
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wired.VendorId);
+        Assert.Equal([0x089D], HeadsetAudioTarget.Cloud3Wired.ProductIds);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wireless.VendorId);
+        Assert.Equal([0x05B7, 0x0C9D], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3SWireless.VendorId);
+        Assert.Equal([0x06BE, 0x02CC], HeadsetAudioTarget.Cloud3SWireless.ProductIds);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.CloudAlphaWireless.VendorId);
+        Assert.Equal([0x098D], HeadsetAudioTarget.CloudAlphaWireless.ProductIds);
+        Assert.Equal(0x0951, HeadsetAudioTarget.Cloud2WirelessKingston.VendorId);
+        Assert.Equal([0x1718], HeadsetAudioTarget.Cloud2WirelessKingston.ProductIds);
+    }
+
     private sealed class StubDriver : IHeadsetDriver
     {
         public string DisplayName => "HyperX Cloud III Wireless (Mock)";

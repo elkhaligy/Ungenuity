@@ -352,7 +352,7 @@ public sealed class ShortcutDispatcherTests
 
     private sealed class FakePrerequisitesChecker : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
     }
 
     private sealed class SyncUiDispatcher : IUiDispatcher

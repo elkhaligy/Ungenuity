@@ -103,7 +103,8 @@ public static class AvaloniaCompositionRoot
             sp.GetRequiredService<IUiDispatcher>(),
             fileDialogService: sp.GetRequiredService<IFileDialogService>(),
             hidTraceLogger: sp.GetRequiredService<IHidTraceLogger>(),
-            appSettingsStore: sp.GetRequiredService<IAppSettingsStore>()));
+            appSettingsStore: sp.GetRequiredService<IAppSettingsStore>(),
+            backendTools: sp.GetRequiredService<IAudioBackendToolsService>()));
         services.AddSingleton(sp => new MainViewModel(
             sp.GetRequiredService<IHeadsetDriver>(),
             sp.GetRequiredService<IProfileStore>(),
@@ -165,6 +166,8 @@ public static class AvaloniaCompositionRoot
             sp.GetRequiredService<EqualizerApoConfigWriter>(),
             sp.GetRequiredService<SpatialAudioService>()));
         services.AddSingleton<IAudioPrerequisitesChecker>(sp => sp.GetRequiredService<AudioPrerequisitesChecker>());
+        services.AddSingleton<WindowsAudioBackendToolsService>();
+        services.AddSingleton<IAudioBackendToolsService>(sp => sp.GetRequiredService<WindowsAudioBackendToolsService>());
         services.AddSingleton<WindowsAudioEndpointService>();
         services.AddSingleton<IAudioEndpointService>(sp => sp.GetRequiredService<WindowsAudioEndpointService>());
         services.AddSingleton<WindowsRawInputShortcutService>();
@@ -186,6 +189,7 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton<IDspConfigWriter, NoOpDspConfigWriter>();
         services.AddSingleton<ISpatialAudioService, NoOpSpatialAudioService>();
         services.AddSingleton<IAudioPrerequisitesChecker, NoOpAudioPrerequisitesChecker>();
+        services.AddSingleton<IAudioBackendToolsService>(NoOpAudioBackendToolsService.Instance);
         services.AddSingleton<IAudioEndpointService, NoOpAudioEndpointService>();
         services.AddSingleton<IGlobalShortcutService, NoOpGlobalShortcutService>();
         services.AddSingleton<IShortcutAudioCueService>(NoOpShortcutAudioCueService.Instance);

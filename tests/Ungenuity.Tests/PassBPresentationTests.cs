@@ -145,7 +145,7 @@ public sealed class PassBPresentationTests
             SidetoneGainRange.Symmetric6Db);
         using MainViewModel vm = await CreateInitializedViewModelAsync(driver);
 
-        Assert.Equal(EqStatusKind.ApoActive, vm.EqStatusKind);
+        Assert.Equal(EqStatusKind.DspActive, vm.EqStatusKind);
         Assert.Equal("APO Active", vm.EqStatusLabel);
 
         vm.DeviceDiagnostics.HardwareEqEnabled = true;
@@ -158,8 +158,8 @@ public sealed class PassBPresentationTests
 
         vm.AudioEq.IsEqBypassed = false;
         vm.DeviceDiagnostics.HardwareEqEnabled = false;
-        vm.DeviceDiagnostics.HasMasterConfigIncludes = false;
-        Assert.Equal(EqStatusKind.ApoInactive, vm.EqStatusKind);
+        vm.DeviceDiagnostics.HasDspConfigLinked = false;
+        Assert.Equal(EqStatusKind.DspInactive, vm.EqStatusKind);
         Assert.Equal("APO Inactive", vm.EqStatusLabel);
     }
 
@@ -261,7 +261,10 @@ public sealed class PassBPresentationTests
 
     private sealed class StubPrereqs(bool apoInstalled, bool hasIncludes) : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(apoInstalled, @"C:\APO", hasIncludes, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", apoInstalled, @"C:\APO", hasIncludes, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", [])
+        {
+            DspBackendShortName = "APO",
+        };
     }
 
     private sealed class StubStore : IProfileStore
@@ -314,7 +317,9 @@ public sealed class PassBPresentationTests
         public void SetResolvedPlaybackEndpoint(AudioEndpointInfo? playbackEndpoint) { }
         public Task<SpatialMode> GetActiveModeAsync(CancellationToken ct = default) => Task.FromResult(SpatialMode.Off);
         public Task<SpatialSwitchResult> SetModeAsync(SpatialMode mode, CancellationToken ct = default) => Task.FromResult(new SpatialSwitchResult(true, mode, ExitCode: 0));
-        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SpatialMode>>([]);
+        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<SpatialMode>>(
+                [SpatialMode.Off, SpatialMode.DtsHeadphoneX, SpatialMode.WindowsSonic, SpatialMode.HeSuVi]);
     }
 
     private sealed class StubHeadsetDriver(

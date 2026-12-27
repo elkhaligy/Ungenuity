@@ -1097,7 +1097,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
 
     private sealed class StubPrereqs : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, false, null, false, null, []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, false, null, false, null, []);
     }
 
     private sealed class StubDspWriter : IDspConfigWriter

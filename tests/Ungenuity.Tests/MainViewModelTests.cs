@@ -769,14 +769,18 @@ public sealed class MainViewModelTests
     {
         public AudioDiagnosticStatus Check() =>
             new(
-                IsEqualizerApoInstalled: true,
-                EqualizerApoInstallPath: @"C:\Program Files\EqualizerAPO",
-                HasMasterConfigIncludes: true,
-                IsRnNoisePluginInstalled: true,
-                RnNoisePluginPath: @"C:\Program Files\EqualizerAPO\VSTPlugins\rnnoise_mono.dll",
-                IsSoundVolumeViewAvailable: true,
-                SoundVolumeViewPath: @"C:\Tools\SoundVolumeView.exe",
-                Warnings: []);
+                DspBackendName: "Equalizer APO",
+                IsDspBackendReady: true,
+                DspBackendPath: @"C:\Program Files\EqualizerAPO",
+                HasDspConfigLinked: true,
+                IsMicNoiseSuppressionReady: true,
+                MicNoiseSuppressionPluginPath: @"C:\Program Files\EqualizerAPO\VSTPlugins\rnnoise_mono.dll",
+                IsSpatialToolAvailable: true,
+                SpatialToolPath: @"C:\Tools\SoundVolumeView.exe",
+                Warnings: [])
+            {
+                DspBackendShortName = "APO",
+            };
     }
 
     private sealed class MockAudioEndpointService : IAudioEndpointService

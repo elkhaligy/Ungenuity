@@ -290,11 +290,16 @@ public sealed class EqualizerApoConfigWriterTests : IDisposable
         var checker = new AudioPrerequisitesChecker(writer, spatial);
         AudioDiagnosticStatus missingStatus = checker.Check();
 
-        Assert.False(missingStatus.IsEqualizerApoInstalled);
-        Assert.False(missingStatus.HasMasterConfigIncludes);
-        Assert.False(missingStatus.IsRnNoisePluginInstalled);
-        Assert.False(missingStatus.IsSoundVolumeViewAvailable);
+        Assert.Equal("Equalizer APO", missingStatus.DspBackendName);
+        Assert.Equal("APO", missingStatus.DspBackendShortName);
+        Assert.True(missingStatus.SupportsSpatialTool);
+        Assert.Equal("WINDOWS AUDIO CHECKLIST", missingStatus.ChecklistTitle);
+        Assert.False(missingStatus.IsDspBackendReady);
+        Assert.False(missingStatus.HasDspConfigLinked);
+        Assert.False(missingStatus.IsMicNoiseSuppressionReady);
+        Assert.False(missingStatus.IsSpatialToolAvailable);
         Assert.Equal(4, missingStatus.Warnings.Count);
+        Assert.Equal(3, missingStatus.GetEffectiveWarnings().Count(w => w.IsOptionalWhenDspUnused));
 
         Directory.CreateDirectory(writer.ConfigDirectory);
         Directory.CreateDirectory(writer.VstPluginsDirectory);
@@ -307,12 +312,57 @@ public sealed class EqualizerApoConfigWriterTests : IDisposable
         File.WriteAllBytes(svvExe, [0x01]);
 
         AudioDiagnosticStatus readyStatus = checker.Check();
-        Assert.True(readyStatus.IsEqualizerApoInstalled);
-        Assert.True(readyStatus.HasMasterConfigIncludes);
-        Assert.True(readyStatus.IsRnNoisePluginInstalled);
-        Assert.True(readyStatus.IsSoundVolumeViewAvailable);
-        Assert.Equal(svvExe, readyStatus.SoundVolumeViewPath);
+        Assert.True(readyStatus.IsDspBackendReady);
+        Assert.True(readyStatus.HasDspConfigLinked);
+        Assert.True(readyStatus.IsMicNoiseSuppressionReady);
+        Assert.True(readyStatus.IsSpatialToolAvailable);
+        Assert.Equal(svvExe, readyStatus.SpatialToolPath);
         Assert.Empty(readyStatus.Warnings);
+    }
+
+    [Fact]
+    public void WindowsAudioBackendToolsService_ResolvesConfiguratorAndInstallsSpatialTool()
+    {
+        string appDir = Path.Combine(_tempRoot, "app");
+        string localAppData = Path.Combine(_tempRoot, "local");
+        string apoDir = Path.Combine(_tempRoot, "apo");
+        string sourceDir = Path.Combine(_tempRoot, "source");
+        string bundledSvvDir = Path.Combine(appDir, "Tools", "SoundVolumeView");
+        Directory.CreateDirectory(apoDir);
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(bundledSvvDir);
+
+        var service = new WindowsAudioBackendToolsService(appDir, localAppData);
+        Assert.Equal(WindowsAudioBackendToolsService.EqualizerApoDownloadUrl, service.DspBackendInstallUrl);
+        Assert.True(service.SupportsExternalConfigurator);
+        Assert.True(service.SupportsSpatialToolInstall);
+        Assert.Equal("SoundVolumeView.exe", service.SpatialToolExecutableFileName);
+
+        Assert.Null(service.ResolveExternalConfiguratorPath(apoDir));
+
+        string editorPath = Path.Combine(apoDir, "Editor.exe");
+        File.WriteAllBytes(editorPath, [0x01]);
+        Assert.Equal(editorPath, service.ResolveExternalConfiguratorPath(apoDir));
+
+        string configuratorPath = Path.Combine(apoDir, "Configurator.exe");
+        File.WriteAllBytes(configuratorPath, [0x01]);
+        Assert.Equal(configuratorPath, service.ResolveExternalConfiguratorPath(apoDir));
+
+        Assert.Equal(bundledSvvDir, service.GetSuggestedSpatialToolSearchDirectory(null));
+        Assert.Equal(sourceDir, service.GetSuggestedSpatialToolSearchDirectory(Path.Combine(sourceDir, "SoundVolumeView.exe")));
+
+        string sourceSvv = Path.Combine(sourceDir, "SoundVolumeView.exe");
+        File.WriteAllBytes(sourceSvv, [0x42, 0x43]);
+        var installResult = service.InstallSpatialTool(sourceSvv);
+        Assert.True(installResult.Succeeded);
+        Assert.False(installResult.IsError);
+        string expectedTarget = Path.Combine(localAppData, "Ungenuity", "tools", "SoundVolumeView.exe");
+        Assert.True(File.Exists(expectedTarget));
+        Assert.Equal(new byte[] { 0x42, 0x43 }, File.ReadAllBytes(expectedTarget));
+
+        var missingResult = service.InstallSpatialTool(Path.Combine(sourceDir, "missing.exe"));
+        Assert.False(missingResult.Succeeded);
+        Assert.True(missingResult.IsError);
     }
 
     [Fact]

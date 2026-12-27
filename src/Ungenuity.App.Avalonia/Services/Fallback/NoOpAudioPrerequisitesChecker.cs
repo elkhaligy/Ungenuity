@@ -10,15 +10,24 @@ public sealed class NoOpAudioPrerequisitesChecker : IAudioPrerequisitesChecker
 {
     public AudioDiagnosticStatus Check() =>
         new(
-            IsEqualizerApoInstalled: false,
-            EqualizerApoInstallPath: null,
-            HasMasterConfigIncludes: false,
-            IsRnNoisePluginInstalled: false,
-            RnNoisePluginPath: null,
-            IsSoundVolumeViewAvailable: false,
-            SoundVolumeViewPath: null,
+            DspBackendName: "Software DSP",
+            IsDspBackendReady: false,
+            DspBackendPath: null,
+            HasDspConfigLinked: false,
+            IsMicNoiseSuppressionReady: false,
+            MicNoiseSuppressionPluginPath: null,
+            IsSpatialToolAvailable: false,
+            SpatialToolPath: null,
             Warnings:
             [
-                "Windows Core Audio, Equalizer APO, and SoundVolumeView integration are inactive on this host.",
-            ]);
+                "No software audio DSP backend is active on this host. Hardware USB HID controls remain available.",
+            ])
+        {
+            DspBackendShortName = "DSP",
+            DiagnosticsSectionTitle = "AUDIO ENGINE",
+            RequiresDspConfigLink = false,
+            MicNoiseSuppressionLabel = "AI Noise Suppression (RNNoise)",
+            SupportsMicNoiseSuppressionChunkData = false,
+            SupportsSpatialTool = false,
+        };
 }

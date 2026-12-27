@@ -77,7 +77,7 @@
           </StackPanel>
         </Grid>
 
-        <!-- Inline Equalizer APO Notice (Only when Software EQ is active and APO is not installed) -->
+        <!-- Inline DSP Backend Notice (Only when Software EQ is active and backend is unavailable) -->
         <Border Grid.Row="1"
                 Margin="0,0,0,10"
                 Padding="12,9"
@@ -85,13 +85,13 @@
                 Background="{DynamicResource BgGraphWell}"
                 BorderBrush="{DynamicResource StatusWarningBorder}"
                 BorderThickness="1"
-                IsVisible="{Binding ShowSoftwareEqApoNotice}">
+                IsVisible="{Binding ShowSoftwareEqDspNotice}">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
             <TextBlock Grid.Column="0"
                        Classes="secondary-text"
                        VerticalAlignment="Center"
                        TextWrapping="Wrap"
-                       Text="Equalizer APO is not installed. Software EQ requires Equalizer APO — or enable On-Device Hardware EQ below if supported." />
+                       Text="{Binding SoftwareEqDspNoticeText}" />
             <Button Grid.Column="1"
                     Classes="secondary compact"
                     VerticalAlignment="Center"
@@ -199,7 +199,7 @@
         <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
           <TextBlock Classes="card-header" Text="ON-DEVICE HARDWARE EQ" />
           <TextBlock Classes="secondary-text"
-                     Text="Store this 10-band curve in headset flash (±8 dB). Software Equalizer APO EQ pauses while enabled."
+                     Text="{Binding HardwareEqDescription}"
                      TextWrapping="Wrap" />
         </StackPanel>
 

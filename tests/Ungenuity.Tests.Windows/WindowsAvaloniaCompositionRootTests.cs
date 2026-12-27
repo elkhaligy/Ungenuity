@@ -46,6 +46,7 @@ public sealed class WindowsAvaloniaCompositionRootTests : IDisposable
         Assert.IsType<WindowsShortcutAudioCueService>(provider.GetRequiredService<IShortcutAudioCueService>());
         Assert.IsType<SpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
         Assert.IsType<AudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
+        Assert.IsType<WindowsAudioBackendToolsService>(provider.GetRequiredService<IAudioBackendToolsService>());
         Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
         Assert.IsType<ProfileApplierService>(provider.GetRequiredService<IProfileApplierService>());
         Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);

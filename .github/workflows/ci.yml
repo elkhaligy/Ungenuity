@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - v3.0.0
+  pull_request:
+    branches:
+      - main
+      - master
+      - v3.0.0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (net10.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build Avalonia cross-platform app
+        run: dotnet build src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -f net10.0
+
+      - name: Run cross-platform tests
+        run: dotnet test tests/Ungenuity.Tests/Ungenuity.Tests.csproj
+
+  windows:
+    name: Windows (net10.0 / net10.0-windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build solution
+        run: dotnet build Ungenuity.sln
+
+      - name: Run cross-platform tests
+        run: dotnet test tests/Ungenuity.Tests/Ungenuity.Tests.csproj --no-build
+
+      - name: Run Windows tests
+        run: dotnet test tests/Ungenuity.Tests.Windows/Ungenuity.Tests.Windows.csproj --no-build

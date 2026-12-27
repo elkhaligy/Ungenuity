@@ -97,7 +97,7 @@ public sealed class WindowsAudioEndpointServiceTests
                         _ = service.GetMasterVolumeAsync(sampleEndpoint.Id).GetAwaiter().GetResult();
                         _ = service.GetMuteAsync(sampleEndpoint.Id).GetAwaiter().GetResult();
                     }
-                    catch (COMException)
+                    catch (AudioBackendException)
                     {
                         // Acceptable if a specific virtual device does not expose endpoint volume controls,
                         // whereas InvalidCastException (E_NOINTERFACE from STA/MTA mismatch) must never occur.
@@ -125,5 +125,17 @@ public sealed class WindowsAudioEndpointServiceTests
 
         Assert.InRange(micPeak, 0.0f, 1.0f);
         Assert.InRange(endpointPeak, 0.0f, 1.0f);
+    }
+
+    [Fact]
+    public async Task WindowsAudioEndpointService_InvalidEndpointId_WrapsComExceptionInAudioBackendException()
+    {
+        using var service = new WindowsAudioEndpointService();
+
+        var ex = await Assert.ThrowsAsync<AudioBackendException>(
+            () => service.GetMasterVolumeAsync("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}"));
+
+        Assert.IsType<COMException>(ex.InnerException);
+        Assert.NotNull(ex.ErrorCode);
     }
 }

@@ -64,14 +64,20 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        return _mtaDispatcher.InvokeAsync(() => EnumerateEndpointsOnMta(DataFlow.Render), cancellationToken);
+        return InvokeAudioBackendAsync(
+            () => EnumerateEndpointsOnMta(DataFlow.Render),
+            "enumerating playback endpoints",
+            cancellationToken);
     }
 
     public Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        return _mtaDispatcher.InvokeAsync(() => EnumerateEndpointsOnMta(DataFlow.Capture), cancellationToken);
+        return InvokeAudioBackendAsync(
+            () => EnumerateEndpointsOnMta(DataFlow.Capture),
+            "enumerating capture endpoints",
+            cancellationToken);
     }
 
     public async Task<AudioEndpointInfo?> FindHeadsetPlaybackEndpointAsync(CancellationToken cancellationToken = default)
@@ -98,8 +104,9 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _mtaDispatcher.InvokeAsync(
+        return InvokeAudioBackendAsync(
             () => WithEndpointDeviceOnMta(endpointId, static device => device.AudioEndpointVolume.MasterVolumeLevelScalar),
+            "reading master volume",
             cancellationToken);
     }
 
@@ -110,12 +117,13 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         cancellationToken.ThrowIfCancellationRequested();
 
         float clamped = Math.Clamp(volumeScalar, 0.0f, 1.0f);
-        return _mtaDispatcher.InvokeAsync(
+        return InvokeAudioBackendAsync(
             () => WithEndpointDeviceOnMta(endpointId, device =>
             {
                 device.AudioEndpointVolume.MasterVolumeLevelScalar = clamped;
                 return 0;
             }),
+            "setting master volume",
             cancellationToken);
     }
 
@@ -125,8 +133,9 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _mtaDispatcher.InvokeAsync(
+        return InvokeAudioBackendAsync(
             () => WithEndpointDeviceOnMta(endpointId, static device => device.AudioEndpointVolume.Mute),
+            "reading mute state",
             cancellationToken);
     }
 
@@ -136,12 +145,13 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _mtaDispatcher.InvokeAsync(
+        return InvokeAudioBackendAsync(
             () => WithEndpointDeviceOnMta(endpointId, device =>
             {
                 device.AudioEndpointVolume.Mute = muted;
                 return 0;
             }),
+            "setting mute state",
             cancellationToken);
     }
 
@@ -150,7 +160,7 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _mtaDispatcher.InvokeAsync(GetCaptureMuteOnMta, cancellationToken);
+        return InvokeAudioBackendAsync(GetCaptureMuteOnMta, "reading capture mute state", cancellationToken);
     }
 
     public Task SetCaptureMuteAsync(bool muted, CancellationToken cancellationToken = default)
@@ -158,12 +168,31 @@ public sealed class WindowsAudioEndpointService : IAudioEndpointService
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return _mtaDispatcher.InvokeAsync(() =>
+        return InvokeAudioBackendAsync(() =>
         {
             SetCaptureMuteOnMta(muted);
             return 0;
-        }, cancellationToken);
+        }, "setting capture mute state", cancellationToken);
     }
+
+    private Task<T> InvokeAudioBackendAsync<T>(
+        Func<T> action,
+        string operationName,
+        CancellationToken cancellationToken) =>
+        _mtaDispatcher.InvokeAsync(() =>
+        {
+            try
+            {
+                return action();
+            }
+            catch (COMException ex)
+            {
+                throw new AudioBackendException(
+                    $"Windows Core Audio error during {operationName} (HRESULT 0x{ex.HResult:X8}): {ex.Message}",
+                    ex,
+                    ex.HResult);
+            }
+        }, cancellationToken);
 
     public float GetPeakLevel(string endpointId)
     {

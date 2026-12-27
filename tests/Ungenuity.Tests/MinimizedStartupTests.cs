@@ -123,7 +123,7 @@ public sealed class MinimizedStartupTests : IDisposable
         Assert.Empty(shell.Calls);
 
         // Enable launch on startup -> passes startMinimized: true
-        diag.LaunchOnWindowsStartup = true;
+        diag.LaunchOnStartup = true;
         Assert.Equal([(true, true)], shell.Calls);
 
         // Turn off StartMinimizedToTray -> persists false and rewrites startup with startMinimized: false
@@ -132,7 +132,7 @@ public sealed class MinimizedStartupTests : IDisposable
         Assert.False(settingsStore.Load().StartMinimizedToTray);
 
         // Disable launch on startup
-        diag.LaunchOnWindowsStartup = false;
+        diag.LaunchOnStartup = false;
         Assert.Equal([(true, true), (true, false), (false, false)], shell.Calls);
     }
 
@@ -153,7 +153,7 @@ public sealed class MinimizedStartupTests : IDisposable
 
     private sealed class StubPrereqs : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
     }
 
     private sealed class StubDspWriter : IDspConfigWriter

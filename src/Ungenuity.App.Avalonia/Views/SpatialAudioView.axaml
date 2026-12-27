@@ -22,14 +22,17 @@
         <StackPanel Spacing="16">
           <TextBlock Classes="secondary-text"
                      TextWrapping="Wrap"
-                     Text="Select how Windows Spatial Sound or Equalizer APO renders virtual surround positioning for your headset." />
+                     Text="{Binding SpatialAudio.ModeSelectionDescription}" />
 
-          <!-- >= 46px SegmentedModePill -->
-          <controls:SegmentedModePill SelectedIndex="{Binding SpatialAudio.SelectedModeIndex, Mode=TwoWay}">
-            <controls:SegmentedModeItem IconData="{DynamicResource IconSpeakerOff}" Content="Off" />
-            <controls:SegmentedModeItem IconData="{DynamicResource IconSpatial}" Content="DTS:X" />
-            <controls:SegmentedModeItem IconData="{DynamicResource IconSpeakerOn}" Content="Windows Sonic" />
-            <controls:SegmentedModeItem IconData="{DynamicResource IconHeadset}" Content="HeSuVi" />
+          <!-- >= 46px SegmentedModePill (dynamically filtered by platform-supported modes) -->
+          <controls:SegmentedModePill ItemIconConverter="{StaticResource SpatialModeToIconConverter}"
+                                      ItemsSource="{Binding SpatialAudio.AvailableModeOptions}"
+                                      SelectedIndex="{Binding SpatialAudio.SelectedModeIndex, Mode=TwoWay}">
+            <controls:SegmentedModePill.ItemTemplate>
+              <DataTemplate x:DataType="pvm:SpatialModeOption">
+                <TextBlock Text="{Binding Label}" />
+              </DataTemplate>
+            </controls:SegmentedModePill.ItemTemplate>
           </controls:SegmentedModePill>
 
           <!-- Recessed Active Mode Explanation Well -->
@@ -125,13 +128,13 @@
 
         <StackPanel Spacing="14">
 
-          <!-- Equalizer APO Prerequisite Warning (when APO is missing or config.txt lacks includes) -->
+          <!-- DSP Backend Prerequisite Warning (when backend is missing or unlinked) -->
           <Border Background="{DynamicResource StatusWarningTint}"
                   BorderBrush="{DynamicResource StatusWarningBorder}"
                   BorderThickness="1"
                   CornerRadius="{DynamicResource RadiusControl}"
                   Padding="14,12"
-                  IsVisible="{Binding DeviceDiagnostics.IsApoInactive}">
+                  IsVisible="{Binding DeviceDiagnostics.IsDspPipelineInactive}">
             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
               <Path Grid.Column="0"
                     Width="16"
@@ -146,10 +149,10 @@
               <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                 <TextBlock Classes="label-text"
                            Foreground="{DynamicResource StatusWarning}"
-                           Text="Equalizer APO Prerequisite Inactive" />
+                           Text="{Binding DeviceDiagnostics.HeSuViPrerequisiteWarningTitle}" />
                 <TextBlock Classes="secondary-text"
                            TextWrapping="Wrap"
-                           Text="HeSuVi convolution requires Equalizer APO and active Ungenuity playback includes in config.txt." />
+                           Text="{Binding DeviceDiagnostics.HeSuViPrerequisiteWarningMessage}" />
               </StackPanel>
               <Button Grid.Column="2"
                       Classes="secondary compact"

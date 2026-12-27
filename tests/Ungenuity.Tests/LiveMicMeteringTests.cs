@@ -72,18 +72,18 @@ public sealed class LiveMicMeteringTests
 
         vm.SpatialAudio.SelectedModeIndex = 0;
         Assert.Equal("Direct Stereo", vm.SpatialAudio.ActiveEngineLabel);
-        Assert.Equal("Not Required", vm.SpatialApoStatusLabel);
+        Assert.Equal("Not Required", vm.SpatialDspStatusLabel);
 
         vm.SpatialAudio.SelectedModeIndex = 1;
         Assert.Equal("Windows Spatial", vm.SpatialAudio.ActiveEngineLabel);
-        Assert.Equal("Not Required", vm.SpatialApoStatusLabel);
+        Assert.Equal("Not Required", vm.SpatialDspStatusLabel);
 
         vm.SpatialAudio.SelectedModeIndex = 3;
         Assert.Equal("Equalizer APO", vm.SpatialAudio.ActiveEngineLabel);
-        Assert.Equal("Required · Active", vm.SpatialApoStatusLabel);
+        Assert.Equal("Required · Active", vm.SpatialDspStatusLabel);
 
-        vm.DeviceDiagnostics.HasMasterConfigIncludes = false;
-        Assert.Equal("Required · Inactive", vm.SpatialApoStatusLabel);
+        vm.DeviceDiagnostics.HasDspConfigLinked = false;
+        Assert.Equal("Required · Inactive", vm.SpatialDspStatusLabel);
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate)
@@ -194,7 +194,10 @@ public sealed class LiveMicMeteringTests
 
     private sealed class StubPrereqs : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", [])
+        {
+            DspBackendShortName = "APO",
+        };
     }
 
     private sealed class StubStore : IProfileStore
@@ -227,7 +230,9 @@ public sealed class LiveMicMeteringTests
         public void SetResolvedPlaybackEndpoint(AudioEndpointInfo? playbackEndpoint) { }
         public Task<SpatialMode> GetActiveModeAsync(CancellationToken ct = default) => Task.FromResult(SpatialMode.Off);
         public Task<SpatialSwitchResult> SetModeAsync(SpatialMode mode, CancellationToken ct = default) => Task.FromResult(new SpatialSwitchResult(true, mode, ExitCode: 0));
-        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SpatialMode>>([]);
+        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<SpatialMode>>(
+                [SpatialMode.Off, SpatialMode.DtsHeadphoneX, SpatialMode.WindowsSonic, SpatialMode.HeSuVi]);
     }
 
     private sealed class StubDriver : IHeadsetDriver

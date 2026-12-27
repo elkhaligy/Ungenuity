@@ -20,8 +20,17 @@ public sealed class ProfileApplierService : IProfileApplierService
         _prerequisitesChecker = prerequisitesChecker;
     }
 
-    private bool IsEqualizerApoInstalled() =>
-        _prerequisitesChecker is null || _prerequisitesChecker.Check().IsEqualizerApoInstalled;
+    private (bool IsReady, string BackendName) CheckDspBackendReadiness()
+    {
+        if (_prerequisitesChecker is null)
+        {
+            return (true, "Software DSP");
+        }
+
+        AudioDiagnosticStatus status = _prerequisitesChecker.Check();
+        string name = string.IsNullOrWhiteSpace(status.DspBackendName) ? "Software DSP" : status.DspBackendName;
+        return (status.IsDspBackendReady, name);
+    }
 
     public void SetAudioTarget(HeadsetAudioTarget audioTarget)
     {
@@ -35,6 +44,9 @@ public sealed class ProfileApplierService : IProfileApplierService
         _dspConfigWriter.SetResolvedEndpoints(playbackEndpoint, captureEndpoint);
         _spatialAudioService.SetResolvedPlaybackEndpoint(playbackEndpoint);
     }
+
+    public Task<IReadOnlyList<SpatialMode>> GetAvailableSpatialModesAsync(CancellationToken cancellationToken = default) =>
+        _spatialAudioService.GetAvailableModesAsync(cancellationToken);
 
     public async Task<ProfileApplyResult> ApplyProfileAsync(
         UserProfile profile,
@@ -58,18 +70,19 @@ public sealed class ProfileApplierService : IProfileApplierService
 
         bool dspSucceeded = true;
         string? dspError = null;
-        bool isApoMissing = false;
-        string? requiredApoFeature = null;
+        bool isDspBackendMissing = false;
+        string? requiredDspFeature = null;
 
-        if (!IsEqualizerApoInstalled())
+        (bool isDspReady, string backendName) = CheckDspBackendReadiness();
+        if (!isDspReady)
         {
-            bool apoRequired = ApoRequirementPolicy.IsApoRequired(profile, driverCapabilities, effectiveEqBypassed);
-            if (apoRequired)
+            bool dspRequired = DspRequirementPolicy.IsDspRequired(profile, driverCapabilities, effectiveEqBypassed);
+            if (dspRequired)
             {
-                requiredApoFeature = ApoRequirementPolicy.DescribeRequiredApoFeature(profile, driverCapabilities, effectiveEqBypassed) ?? "Software DSP";
+                requiredDspFeature = DspRequirementPolicy.DescribeRequiredDspFeature(profile, driverCapabilities, effectiveEqBypassed) ?? "Software DSP";
                 dspSucceeded = false;
-                isApoMissing = true;
-                dspError = $"Equalizer APO is required for {requiredApoFeature}.";
+                isDspBackendMissing = true;
+                dspError = $"{backendName} is required for {requiredDspFeature}.";
             }
         }
         else
@@ -109,8 +122,9 @@ public sealed class ProfileApplierService : IProfileApplierService
             SpatialResult: spatialResult,
             HardwareSucceeded: hardwareResult.Succeeded,
             HardwareError: hardwareResult.ErrorMessage,
-            IsApoMissing: isApoMissing,
-            RequiredApoFeatureName: requiredApoFeature);
+            IsDspBackendMissing: isDspBackendMissing,
+            RequiredDspFeatureName: requiredDspFeature,
+            DspBackendName: backendName);
     }
 
     public async Task<DspApplyResult> ApplyPlaybackDspAsync(
@@ -122,13 +136,14 @@ public sealed class ProfileApplierService : IProfileApplierService
     {
         ArgumentNullException.ThrowIfNull(eqProfile);
 
-        if (!IsEqualizerApoInstalled())
+        (bool isDspReady, string backendName) = CheckDspBackendReadiness();
+        if (!isDspReady)
         {
-            bool softwareEqNeeded = !eqBypassed && ApoRequirementPolicy.HasNonFlatEq(eqProfile);
-            bool heSuViNeeded = ApoRequirementPolicy.IsHeSuViRequired(spatialMode);
+            bool softwareEqNeeded = !eqBypassed && DspRequirementPolicy.HasNonFlatEq(eqProfile);
+            bool heSuViNeeded = DspRequirementPolicy.IsHeSuViRequired(spatialMode);
             if (!softwareEqNeeded && !heSuViNeeded)
             {
-                return new DspApplyResult(Succeeded: true);
+                return new DspApplyResult(Succeeded: true, DspBackendName: backendName);
             }
 
             string featureName = softwareEqNeeded && heSuViNeeded
@@ -139,9 +154,10 @@ public sealed class ProfileApplierService : IProfileApplierService
 
             return new DspApplyResult(
                 Succeeded: false,
-                ErrorMessage: $"Equalizer APO is required for {featureName}.",
-                IsApoMissing: true,
-                RequiredFeatureName: featureName);
+                ErrorMessage: $"{backendName} is required for {featureName}.",
+                IsDspBackendMissing: true,
+                RequiredFeatureName: featureName,
+                DspBackendName: backendName);
         }
 
         EqProfile effectiveEq = eqBypassed
@@ -153,11 +169,11 @@ public sealed class ProfileApplierService : IProfileApplierService
             await _dspConfigWriter
                 .ApplyPlaybackAsync(effectiveEq, spatialMode, heSuViWavPath, cancellationToken)
                 .ConfigureAwait(false);
-            return new DspApplyResult(Succeeded: true);
+            return new DspApplyResult(Succeeded: true, DspBackendName: backendName);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
-            return new DspApplyResult(Succeeded: false, ErrorMessage: ex.Message);
+            return new DspApplyResult(Succeeded: false, ErrorMessage: ex.Message, DspBackendName: backendName);
         }
     }
 
@@ -167,28 +183,30 @@ public sealed class ProfileApplierService : IProfileApplierService
     {
         ArgumentNullException.ThrowIfNull(micSettings);
 
-        if (!IsEqualizerApoInstalled())
+        (bool isDspReady, string backendName) = CheckDspBackendReadiness();
+        if (!isDspReady)
         {
-            if (!ApoRequirementPolicy.IsMicDspRequired(micSettings))
+            if (!DspRequirementPolicy.IsMicDspRequired(micSettings))
             {
-                return new DspApplyResult(Succeeded: true);
+                return new DspApplyResult(Succeeded: true, DspBackendName: backendName);
             }
 
             return new DspApplyResult(
                 Succeeded: false,
-                ErrorMessage: "Equalizer APO is required for Microphone DSP.",
-                IsApoMissing: true,
-                RequiredFeatureName: "Microphone DSP");
+                ErrorMessage: $"{backendName} is required for Microphone DSP.",
+                IsDspBackendMissing: true,
+                RequiredFeatureName: "Microphone DSP",
+                DspBackendName: backendName);
         }
 
         try
         {
             await _dspConfigWriter.ApplyMicDspAsync(micSettings, cancellationToken).ConfigureAwait(false);
-            return new DspApplyResult(Succeeded: true);
+            return new DspApplyResult(Succeeded: true, DspBackendName: backendName);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
-            return new DspApplyResult(Succeeded: false, ErrorMessage: ex.Message);
+            return new DspApplyResult(Succeeded: false, ErrorMessage: ex.Message, DspBackendName: backendName);
         }
     }
 

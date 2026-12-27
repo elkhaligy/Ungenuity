@@ -12,10 +12,10 @@ namespace Ungenuity.Presentation.ViewModels;
 
 public enum EqStatusKind
 {
-    ApoActive,
+    DspActive,
     HardwareEq,
     Bypassed,
-    ApoInactive,
+    DspInactive,
 }
 
 public sealed partial class MainViewModel : ObservableObject, IDisposable
@@ -64,7 +64,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _suppressDirtyTracking;
     private bool _isWindowVisible;
     private int? _microphoneTabIndex;
-    private string? _lastNotifiedMissingApoFeature;
+    private string? _lastNotifiedMissingDspFeature;
     private bool _initialized;
     private bool _disposed;
 
@@ -156,17 +156,32 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool ShowSoftwareEqApoNotice =>
-        !DeviceDiagnostics.IsEqualizerApoInstalled &&
-        ApoRequirementPolicy.IsSoftwareEqRequired(
+    public bool ShowSoftwareEqDspNotice =>
+        !DeviceDiagnostics.IsDspBackendReady &&
+        DspRequirementPolicy.IsSoftwareEqRequired(
             AudioEq.ToEqProfile("Active"),
             AudioEq.IsEqBypassed,
             DeviceDiagnostics.HardwareEqEnabled,
             DeviceDiagnostics.Capabilities);
 
-    public bool ShowMicDspApoNotice =>
-        !DeviceDiagnostics.IsEqualizerApoInstalled &&
-        ApoRequirementPolicy.IsMicDspRequired(Microphone.ToMicDspSettings());
+    public string SoftwareEqDspNoticeText =>
+        DeviceDiagnostics.CanInstallDspBackend || DeviceDiagnostics.RequiresDspConfigLink
+            ? $"{DeviceDiagnostics.DspBackendName} is not installed. Software EQ requires {DeviceDiagnostics.DspBackendName} — or enable On-Device Hardware EQ below if supported."
+            : $"{DeviceDiagnostics.DspBackendName} is not available on this host. Software EQ requires an active DSP backend — or enable On-Device Hardware EQ below if supported.";
+
+    public bool ShowMicDspNotice =>
+        !DeviceDiagnostics.IsDspBackendReady &&
+        DspRequirementPolicy.IsMicDspRequired(Microphone.ToMicDspSettings());
+
+    public string MicDspNoticeText =>
+        $"{DeviceDiagnostics.DspBackendName} is required for Microphone DSP (RNNoise, High-Pass filter, Mic EQ, and Mic Preamp).";
+
+    public string HardwareEqDescription =>
+        DeviceDiagnostics.CanInstallDspBackend || DeviceDiagnostics.RequiresDspConfigLink
+            ? $"Store this 10-band curve in headset flash (±8 dB). Software {DeviceDiagnostics.DspBackendName} EQ pauses while enabled."
+            : "Store this 10-band curve in headset flash (±8 dB). Software EQ pauses while enabled.";
+
+    public string SpatialDspDependencyLabel => $"{DeviceDiagnostics.DspBackendShortName} Dependency";
 
     public ObservableCollection<UserProfile> Profiles { get; }
     public ObservableCollection<ProfileMenuItemViewModel> TrayProfileItems { get; }
@@ -224,13 +239,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 return EqStatusKind.HardwareEq;
             }
 
-            if (DeviceDiagnostics.IsEqualizerApoInstalled &&
-                DeviceDiagnostics.HasMasterConfigIncludes)
+            if (DeviceDiagnostics.IsDspPipelineReady)
             {
-                return EqStatusKind.ApoActive;
+                return EqStatusKind.DspActive;
             }
 
-            return EqStatusKind.ApoInactive;
+            return EqStatusKind.DspInactive;
         }
     }
 
@@ -238,13 +252,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         EqStatusKind.Bypassed => "EQ Bypassed",
         EqStatusKind.HardwareEq => "Hardware EQ",
-        EqStatusKind.ApoActive => "APO Active",
-        _ => "APO Inactive",
+        EqStatusKind.DspActive => $"{DeviceDiagnostics.DspBackendShortName} Active",
+        _ => $"{DeviceDiagnostics.DspBackendShortName} Inactive",
     };
 
-    public string SpatialApoStatusLabel => !SpatialAudio.IsHeSuViSelected
+    public string SpatialDspStatusLabel => !SpatialAudio.IsHeSuViSelected
         ? "Not Required"
-        : DeviceDiagnostics.IsApoReady
+        : DeviceDiagnostics.IsDspPipelineReady
             ? "Required · Active"
             : "Required · Inactive";
 
@@ -298,6 +312,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastObservedConnectionState = _activeDriver.ConnectionState;
         }
 
+        IReadOnlyList<SpatialMode> availableModes = await _profileApplier
+            .GetAvailableSpatialModesAsync(cancellationToken)
+            .ConfigureAwait(false);
+
         await _dispatcher.InvokeAsync(() =>
         {
             _suppressProfileSwitch = true;
@@ -313,15 +331,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 EditableProfileName = initialProfile?.Name ?? string.Empty;
                 IsRenamingProfile = false;
 
+                UpdateDriverPresentation();
+                DeviceDiagnostics.RefreshDiagnostics();
+                SpatialAudio.DspBackendName = DeviceDiagnostics.DspBackendName;
+                SpatialAudio.UpdateAvailableModes(availableModes);
+
                 if (initialProfile is not null)
                 {
                     LoadProfileIntoViewModels(initialProfile);
                 }
 
                 RebuildTrayProfileItems();
-                UpdateDriverPresentation();
-                DeviceDiagnostics.RefreshDiagnostics();
-                UpdateApoRequirementPresentation();
+                UpdateDspRequirementPresentation();
                 HasUnsavedChanges = false;
                 DeleteProfileCommand.NotifyCanExecuteChanged();
                 NotifyEqStatusPresentation();
@@ -822,15 +843,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             if (!result.DspSucceeded)
             {
-                if (result.IsApoMissing)
+                if (result.IsDspBackendMissing)
                 {
-                    ReportApoMissingOnce(result.RequiredApoFeatureName ?? "Software DSP");
+                    ReportDspBackendMissingOnce(result.RequiredDspFeatureName ?? "Software DSP");
                 }
                 else
                 {
+                    string backendName = string.IsNullOrWhiteSpace(result.DspBackendName)
+                        ? DeviceDiagnostics.DspBackendName
+                        : result.DspBackendName;
                     ShowStatusBanner(
-                        "Equalizer APO Write Failed",
-                        result.DspError ?? "Unable to write Equalizer APO configuration files.",
+                        $"{backendName} Write Failed",
+                        result.DspError ?? $"Unable to write {backendName} configuration files.",
                         isError: true);
                 }
             }
@@ -902,7 +926,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SpatialAudio.LoadFromProfile(profile.SpatialMode, profile.HeSuViWavPath);
         Microphone.LoadFromProfile(profile.MicDspSettings);
         DeviceDiagnostics.LoadFromProfile(profile);
-        UpdateApoRequirementPresentation();
+        UpdateDspRequirementPresentation();
         NotifyEqStatusPresentation();
     }
 
@@ -912,10 +936,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         AudioEq.IsHardwareEqActiveProvider = IsHardwareEqActiveForConnectedDriver;
         AudioEq.HardwareEqProfileSync = SyncHardwareEqProfileAsync;
         AudioEq.StatusReporter = ShowStatusBanner;
-        AudioEq.ApoMissingReporter = ReportApoMissingOnce;
+        AudioEq.DspBackendMissingReporter = ReportDspBackendMissingOnce;
         Microphone.StatusReporter = ShowStatusBanner;
-        Microphone.ApoMissingReporter = ReportApoMissingOnce;
+        Microphone.DspBackendMissingReporter = ReportDspBackendMissingOnce;
         DeviceDiagnostics.StatusReporter = ShowStatusBanner;
+        DeviceDiagnostics.DiagnosticsRefreshed = () => RefreshAvailableSpatialModesAsync();
         Updates.StatusReporter = ShowStatusBanner;
 
         AudioEq.PropertyChanged += OnChildSettingPropertyChanged;
@@ -964,14 +989,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 SpatialAudio.UpdateFromSwitchResult(spatialResult);
                 if (!dspResult.Succeeded)
                 {
-                    if (dspResult.IsApoMissing)
+                    if (dspResult.IsDspBackendMissing)
                     {
-                        ReportApoMissingOnce(dspResult.RequiredFeatureName ?? "HeSuVi spatial audio");
+                        ReportDspBackendMissingOnce(dspResult.RequiredFeatureName ?? "HeSuVi spatial audio");
                     }
                     else
                     {
+                        string backendName = string.IsNullOrWhiteSpace(dspResult.DspBackendName)
+                            ? DeviceDiagnostics.DspBackendName
+                            : dspResult.DspBackendName;
                         ShowStatusBanner(
-                            "Equalizer APO Write Failed",
+                            $"{backendName} Write Failed",
                             dspResult.ErrorMessage ?? "Unable to update playback convolution config.",
                             isError: true);
                     }
@@ -1785,10 +1813,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public async Task RefreshAvailableSpatialModesAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        IReadOnlyList<SpatialMode> availableModes = await _profileApplier
+            .GetAvailableSpatialModesAsync(cancellationToken)
+            .ConfigureAwait(false);
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (!_disposed)
+            {
+                SpatialAudio.UpdateAvailableModes(availableModes);
+            }
+        }).ConfigureAwait(false);
+    }
+
     private void OnBandGainChanged(object? sender, EventArgs e)
     {
         UpdateHasUnsavedChanges();
-        UpdateApoRequirementPresentation();
+        UpdateDspRequirementPresentation();
     }
 
     private void OnChildSettingPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -1796,60 +1843,72 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (string.IsNullOrEmpty(e.PropertyName) || ProfileTrackedProperties.Contains(e.PropertyName))
         {
             UpdateHasUnsavedChanges();
-            UpdateApoRequirementPresentation();
+            UpdateDspRequirementPresentation();
         }
 
         if (string.IsNullOrEmpty(e.PropertyName) ||
             e.PropertyName is nameof(AudioEqViewModel.IsEqBypassed)
-                or nameof(DeviceDiagnosticsViewModel.IsEqualizerApoInstalled)
-                or nameof(DeviceDiagnosticsViewModel.HasMasterConfigIncludes)
+                or nameof(DeviceDiagnosticsViewModel.IsDspBackendReady)
+                or nameof(DeviceDiagnosticsViewModel.HasDspConfigLinked)
+                or nameof(DeviceDiagnosticsViewModel.RequiresDspConfigLink)
+                or nameof(DeviceDiagnosticsViewModel.DspBackendName)
+                or nameof(DeviceDiagnosticsViewModel.DspBackendShortName)
                 or nameof(DeviceDiagnosticsViewModel.HardwareEqEnabled)
                 or nameof(DeviceDiagnosticsViewModel.IsConnected)
                 or nameof(DeviceDiagnosticsViewModel.Capabilities)
                 or nameof(SpatialAudioViewModel.SelectedMode))
         {
-            UpdateApoRequirementPresentation();
+            SpatialAudio.DspBackendName = DeviceDiagnostics.DspBackendName;
+            UpdateDspRequirementPresentation();
             NotifyEqStatusPresentation();
         }
     }
 
-    private void UpdateApoRequirementPresentation()
+    private void UpdateDspRequirementPresentation()
     {
-        bool softwareEqNeeded = ApoRequirementPolicy.IsSoftwareEqRequired(
+        bool softwareEqNeeded = DspRequirementPolicy.IsSoftwareEqRequired(
             AudioEq.ToEqProfile("Active"),
             AudioEq.IsEqBypassed,
             DeviceDiagnostics.HardwareEqEnabled,
             DeviceDiagnostics.Capabilities);
-        bool micDspNeeded = ApoRequirementPolicy.IsMicDspRequired(Microphone.ToMicDspSettings());
-        bool heSuViNeeded = ApoRequirementPolicy.IsHeSuViRequired(SpatialAudio.SelectedMode);
+        bool micDspNeeded = DspRequirementPolicy.IsMicDspRequired(Microphone.ToMicDspSettings());
+        bool heSuViNeeded = DspRequirementPolicy.IsHeSuViRequired(SpatialAudio.SelectedMode);
         bool required = softwareEqNeeded || micDspNeeded || heSuViNeeded;
 
-        DeviceDiagnostics.IsApoCurrentlyRequired = required;
-        if (DeviceDiagnostics.IsEqualizerApoInstalled || !required)
+        DeviceDiagnostics.IsDspCurrentlyRequired = required;
+        if (DeviceDiagnostics.IsDspBackendReady || !required)
         {
-            _lastNotifiedMissingApoFeature = null;
+            _lastNotifiedMissingDspFeature = null;
         }
 
-        OnPropertyChanged(nameof(ShowSoftwareEqApoNotice));
-        OnPropertyChanged(nameof(ShowMicDspApoNotice));
+        OnPropertyChanged(nameof(ShowSoftwareEqDspNotice));
+        OnPropertyChanged(nameof(SoftwareEqDspNoticeText));
+        OnPropertyChanged(nameof(ShowMicDspNotice));
+        OnPropertyChanged(nameof(MicDspNoticeText));
+        OnPropertyChanged(nameof(HardwareEqDescription));
+        OnPropertyChanged(nameof(SpatialDspDependencyLabel));
     }
 
-    private void ReportApoMissingOnce(string featureName)
+    private void ReportDspBackendMissingOnce(string featureName)
     {
-        if (DeviceDiagnostics.IsEqualizerApoInstalled)
+        if (DeviceDiagnostics.IsDspBackendReady)
         {
             return;
         }
 
-        if (string.Equals(_lastNotifiedMissingApoFeature, featureName, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(_lastNotifiedMissingDspFeature, featureName, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
 
-        _lastNotifiedMissingApoFeature = featureName;
+        _lastNotifiedMissingDspFeature = featureName;
+        string backendName = DeviceDiagnostics.DspBackendName;
+        string message = DeviceDiagnostics.CanInstallDspBackend
+            ? $"{backendName} is not installed and is needed for {featureName}. Install {backendName} in Settings & Setup to enable this feature."
+            : $"{backendName} is not available on this host and is needed for {featureName}.";
         ShowStatusBanner(
-            "Equalizer APO Required",
-            $"Equalizer APO is not installed and is needed for {featureName}. Install Equalizer APO in Settings & Setup to enable this feature.",
+            $"{backendName} Required",
+            message,
             isError: false);
     }
 
@@ -1857,7 +1916,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(EqStatusKind));
         OnPropertyChanged(nameof(EqStatusLabel));
-        OnPropertyChanged(nameof(SpatialApoStatusLabel));
+        OnPropertyChanged(nameof(SpatialDspStatusLabel));
+        OnPropertyChanged(nameof(SpatialDspDependencyLabel));
     }
 
     private void UpdateHasUnsavedChanges()

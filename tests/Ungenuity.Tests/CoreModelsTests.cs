@@ -105,16 +105,23 @@ public sealed class CoreModelsTests
         Assert.Equal(SpatialMode.DtsHeadphoneX, switchResult.RequestedMode);
 
         var diag = new AudioDiagnosticStatus(
-            IsEqualizerApoInstalled: true,
-            EqualizerApoInstallPath: @"C:\Program Files\EqualizerAPO",
-            HasMasterConfigIncludes: true,
-            IsRnNoisePluginInstalled: false,
-            RnNoisePluginPath: null,
-            IsSoundVolumeViewAvailable: true,
-            SoundVolumeViewPath: "SoundVolumeView.exe",
+            DspBackendName: "Equalizer APO",
+            IsDspBackendReady: true,
+            DspBackendPath: @"C:\Program Files\EqualizerAPO",
+            HasDspConfigLinked: true,
+            IsMicNoiseSuppressionReady: false,
+            MicNoiseSuppressionPluginPath: null,
+            IsSpatialToolAvailable: true,
+            SpatialToolPath: "SoundVolumeView.exe",
             Warnings: ["RNNoise missing"]);
-        Assert.True(diag.IsEqualizerApoInstalled);
+        Assert.True(diag.IsDspBackendReady);
+        Assert.Equal("Equalizer APO", diag.DspBackendName);
         Assert.Single(diag.Warnings);
+
+        var backendEx = new AudioBackendException("Backend failed", new InvalidOperationException("inner"), unchecked((int)0x80070005));
+        Assert.Equal("Backend failed", backendEx.Message);
+        Assert.Equal(unchecked((int)0x80070005), backendEx.ErrorCode);
+        Assert.IsType<InvalidOperationException>(backendEx.InnerException);
 
         var volArgs = new AudioVolumeChangedEventArgs("ep-1", IsCapture: true, 0.75f, Muted: false);
         Assert.True(volArgs.IsCapture);
@@ -128,26 +135,55 @@ public sealed class CoreModelsTests
         Assert.Equal("Headphones HyperX Cloud III", HeadsetAudioTarget.Cloud3Wired.PlaybackApoDeviceScope);
         Assert.Equal("Microphone HyperX Cloud III", HeadsetAudioTarget.Cloud3Wired.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud III\Device\Headphones\Render", HeadsetAudioTarget.Cloud3Wired.SpatialDeviceId);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wired.VendorId);
+        Assert.Equal([0x089D], HeadsetAudioTarget.Cloud3Wired.ProductIds);
+        Assert.True(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x089D));
+        Assert.False(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x05B7));
 
         Assert.Equal("HyperX Cloud III Wireless", HeadsetAudioTarget.Cloud3Wireless.EndpointNameToken);
         Assert.Equal("Headphones HyperX Cloud III Wireless", HeadsetAudioTarget.Cloud3Wireless.PlaybackApoDeviceScope);
         Assert.Equal("Microphone HyperX Cloud III Wireless", HeadsetAudioTarget.Cloud3Wireless.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud III Wireless\Device\Headphones\Render", HeadsetAudioTarget.Cloud3Wireless.SpatialDeviceId);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wireless.VendorId);
+        Assert.Equal([0x05B7, 0x0C9D], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
+        Assert.True(HeadsetAudioTarget.Cloud3Wireless.MatchesUsbDevice(0x03F0, 0x05B7));
+        Assert.True(HeadsetAudioTarget.Cloud3Wireless.MatchesUsbDevice(0x03F0, 0x0C9D));
 
         Assert.Equal("HyperX Cloud III S Wireless", HeadsetAudioTarget.Cloud3SWireless.EndpointNameToken);
         Assert.Equal("Speakers HyperX Cloud III S Wireless", HeadsetAudioTarget.Cloud3SWireless.PlaybackApoDeviceScope);
         Assert.Equal("Microphone HyperX Cloud III S Wireless", HeadsetAudioTarget.Cloud3SWireless.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud III S Wireless\Device\Speakers\Render", HeadsetAudioTarget.Cloud3SWireless.SpatialDeviceId);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3SWireless.VendorId);
+        Assert.Equal([0x06BE, 0x02CC], HeadsetAudioTarget.Cloud3SWireless.ProductIds);
+        Assert.True(HeadsetAudioTarget.Cloud3SWireless.MatchesUsbDevice(0x03F0, 0x06BE));
+        Assert.True(HeadsetAudioTarget.Cloud3SWireless.MatchesUsbDevice(0x03F0, 0x02CC));
 
         Assert.Equal("HyperX Cloud Alpha Wireless", HeadsetAudioTarget.CloudAlphaWireless.EndpointNameToken);
         Assert.Equal("Headphones HyperX Cloud Alpha Wireless", HeadsetAudioTarget.CloudAlphaWireless.PlaybackApoDeviceScope);
         Assert.Equal("Microphone HyperX Cloud Alpha Wireless", HeadsetAudioTarget.CloudAlphaWireless.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud Alpha Wireless\Device\Headphones\Render", HeadsetAudioTarget.CloudAlphaWireless.SpatialDeviceId);
+        Assert.Equal(0x03F0, HeadsetAudioTarget.CloudAlphaWireless.VendorId);
+        Assert.Equal([0x098D], HeadsetAudioTarget.CloudAlphaWireless.ProductIds);
+        Assert.True(HeadsetAudioTarget.CloudAlphaWireless.MatchesUsbDevice(0x03F0, 0x098D));
 
         Assert.Equal("HyperX Cloud II Wireless", HeadsetAudioTarget.Cloud2WirelessKingston.EndpointNameToken);
         Assert.Equal("Speakers HyperX Cloud II Wireless", HeadsetAudioTarget.Cloud2WirelessKingston.PlaybackApoDeviceScope);
         Assert.Equal("Microphone HyperX Cloud II Wireless", HeadsetAudioTarget.Cloud2WirelessKingston.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud II Wireless\Device\Speakers\Render", HeadsetAudioTarget.Cloud2WirelessKingston.SpatialDeviceId);
+        Assert.Equal(0x0951, HeadsetAudioTarget.Cloud2WirelessKingston.VendorId);
+        Assert.Equal([0x1718], HeadsetAudioTarget.Cloud2WirelessKingston.ProductIds);
+        Assert.True(HeadsetAudioTarget.Cloud2WirelessKingston.MatchesUsbDevice(0x0951, 0x1718));
+
+        // 4-arg backward-compatible construction & value equality for ProductIds
+        var legacyTarget = new HeadsetAudioTarget("Tok", "Pb", "Cap", "Sp");
+        Assert.Equal(0, legacyTarget.VendorId);
+        Assert.Empty(legacyTarget.ProductIds);
+        Assert.False(legacyTarget.MatchesUsbDevice(0, 0));
+
+        var eqA = new HeadsetAudioTarget("Tok", "Pb", "Cap", "Sp", 0x03F0, [0x05B7, 0x0C9D]);
+        var eqB = new HeadsetAudioTarget("Tok", "Pb", "Cap", "Sp", 0x03F0, [0x05B7, 0x0C9D]);
+        Assert.Equal(eqA, eqB);
+        Assert.Equal(eqA.GetHashCode(), eqB.GetHashCode());
 
         var mmEndpoint = new AudioEndpointInfo(
             "{0.0.0.00000000}.{2b61f443-350a-4a04-869f-c318b3878296}",

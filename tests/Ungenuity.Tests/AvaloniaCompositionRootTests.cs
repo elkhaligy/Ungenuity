@@ -36,6 +36,7 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.IsType<NoOpDspConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
         Assert.IsType<NoOpSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
         Assert.IsType<NoOpAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
+        Assert.Same(NoOpAudioBackendToolsService.Instance, provider.GetRequiredService<IAudioBackendToolsService>());
         Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
         Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
         Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
@@ -52,12 +53,53 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.Equal(4, mainVm.Profiles.Count);
         Assert.NotNull(mainVm.SelectedProfile);
         Assert.NotEmpty(mainVm.DeviceDiagnostics.DiagnosticWarnings);
+        Assert.False(mainVm.DeviceDiagnostics.ShowInstallDspBackendButton);
+        Assert.False(mainVm.DeviceDiagnostics.ShowExternalConfiguratorButton);
+        Assert.False(mainVm.DeviceDiagnostics.SupportsSpatialTool);
+        Assert.Equal([SpatialMode.Off], mainVm.SpatialAudio.AvailableModes);
 
         // Exercising startup toggle, EQ bypass, and clipboard copy in fallback mode must not throw.
-        mainVm.DeviceDiagnostics.LaunchOnWindowsStartup = true;
+        mainVm.DeviceDiagnostics.LaunchOnStartup = true;
         mainVm.AudioEq.IsEqBypassed = true;
         await mainVm.DeviceDiagnostics.CopyHidTraceLogPathCommand.ExecuteAsync(null);
         await shell.CopyTextToClipboardAsync("test");
+    }
+
+    [Fact]
+    public void AvaloniaFileDialogService_ResolvesOsAwareDefaultWavDirectoryAndExecutableFilters()
+    {
+        var winDir = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: true,
+            directoryExists: path => path.Contains("EqualizerAPO", StringComparison.OrdinalIgnoreCase),
+            programFilesPath: @"C:\Program Files");
+        Assert.Equal(Path.Combine(@"C:\Program Files", "EqualizerAPO", "config", "HeSuVi"), winDir);
+
+        var linuxConfigDir = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: false,
+            directoryExists: path => path.Contains("ungenuity", StringComparison.OrdinalIgnoreCase),
+            xdgConfigHome: "/home/tester/.config",
+            myMusicPath: "/home/tester/Music",
+            userProfilePath: "/home/tester");
+        Assert.Equal(Path.Combine("/home/tester/.config", "ungenuity", "hesuvi"), linuxConfigDir);
+
+        var linuxMusicFallback = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: false,
+            directoryExists: path => path == "/home/tester/Music",
+            xdgConfigHome: "/home/tester/.config",
+            myMusicPath: "/home/tester/Music",
+            userProfilePath: "/home/tester");
+        Assert.Equal("/home/tester/Music", linuxMusicFallback);
+
+        var winTypes = AvaloniaFileDialogService.BuildExecutableFileTypes("SoundVolumeView.exe", isWindows: true);
+        Assert.Contains("*.exe", winTypes[0].Patterns!);
+
+        var linuxTypes = AvaloniaFileDialogService.BuildExecutableFileTypes("pw-cli", isWindows: false);
+        Assert.DoesNotContain("*.exe", linuxTypes[0].Patterns!);
+        Assert.Contains("pw-cli", linuxTypes[0].Patterns!);
+        Assert.Contains("*", linuxTypes[0].Patterns!);
     }
 
     [Theory]

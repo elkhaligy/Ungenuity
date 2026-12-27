@@ -521,11 +521,17 @@ public sealed class ShortcutDispatcher : IDisposable
             }
             else
             {
+                IReadOnlyList<SpatialMode> available = _spatialAudio.AvailableModes;
                 lock (_stateGate)
                 {
-                    targetMode = _lastNonOffSpatialMode == SpatialMode.Off
-                        ? SpatialMode.WindowsSonic
-                        : _lastNonOffSpatialMode;
+                    if (_lastNonOffSpatialMode != SpatialMode.Off && available.Contains(_lastNonOffSpatialMode))
+                    {
+                        targetMode = _lastNonOffSpatialMode;
+                    }
+                    else
+                    {
+                        targetMode = available.FirstOrDefault(static m => m != SpatialMode.Off);
+                    }
                 }
             }
         }).ConfigureAwait(false);

@@ -36,7 +36,7 @@
                   </StackPanel>
                   <ToggleSwitch Grid.Column="1"
                                 VerticalAlignment="Center"
-                                IsChecked="{Binding DeviceDiagnostics.LaunchOnWindowsStartup, Mode=TwoWay}" />
+                                IsChecked="{Binding DeviceDiagnostics.LaunchOnStartup, Mode=TwoWay}" />
                 </Grid>
 
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14" Margin="12,0,0,0">
@@ -271,7 +271,7 @@
                          Classes="muted-text"
                          VerticalAlignment="Center"
                          TextWrapping="Wrap"
-                         Text="Copy formatted device, USB ID, and APO status for issue reports." />
+                         Text="{Binding DeviceDiagnostics.DiagnosticsCopyHint}" />
               <Button Grid.Column="1"
                       Classes="secondary compact"
                       Content="Reconnect"
@@ -282,9 +282,9 @@
 
       </Grid>
 
-      <!-- Right Column: Card 2 — Audio Engine & Equalizer APO -->
+      <!-- Right Column: Card 2 — Audio Engine & Backend Diagnostics -->
       <controls:CardContainer Grid.Column="1"
-                              Header="AUDIO ENGINE &amp; EQUALIZER APO"
+                              Header="{Binding DeviceDiagnostics.DiagnosticsSectionTitle}"
                               Padding="{DynamicResource PageCardPadding}">
         <controls:CardContainer.HeaderRight>
           <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -304,8 +304,9 @@
             </Button>
 
             <Button Classes="secondary compact"
-                    IsEnabled="{Binding DeviceDiagnostics.CanOpenEqualizerApoConfigurator}"
-                    Command="{Binding DeviceDiagnostics.OpenEqualizerApoConfiguratorCommand}">
+                    IsVisible="{Binding DeviceDiagnostics.ShowExternalConfiguratorButton}"
+                    IsEnabled="{Binding DeviceDiagnostics.CanOpenExternalConfigurator}"
+                    Command="{Binding DeviceDiagnostics.OpenExternalConfiguratorCommand}">
               <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                 <Path Width="13"
                       Height="13"
@@ -315,7 +316,7 @@
                       StrokeLineCap="Round"
                       StrokeJoin="Round"
                       Data="{DynamicResource IconExternalLink}" />
-                <TextBlock VerticalAlignment="Center" Text="Open Configurator" />
+                <TextBlock VerticalAlignment="Center" Text="{Binding DeviceDiagnostics.ExternalConfiguratorLabel}" />
               </StackPanel>
             </Button>
           </StackPanel>
@@ -323,7 +324,7 @@
 
         <StackPanel Spacing="10">
 
-          <!-- Check 1: Equalizer APO Installed -->
+          <!-- Check 1: DSP Backend Ready -->
           <Border Background="{DynamicResource BgGraphWell}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
@@ -331,50 +332,51 @@
                   Padding="12,10">
             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
               <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                <TextBlock Classes="label-text" Text="Equalizer APO" />
+                <TextBlock Classes="label-text" Text="{Binding DeviceDiagnostics.DspBackendName}" />
                 <TextBlock Classes="metric-sm"
-                           Text="{Binding DeviceDiagnostics.EqualizerApoPathDisplay}"
-                           ToolTip.Tip="{Binding DeviceDiagnostics.EqualizerApoPathDisplay}"
+                           Text="{Binding DeviceDiagnostics.DspBackendPathDisplay}"
+                           ToolTip.Tip="{Binding DeviceDiagnostics.DspBackendPathDisplay}"
                            TextTrimming="CharacterEllipsis" />
               </StackPanel>
               <controls:StatusPill Grid.Column="1"
                                    Classes="compact"
-                                   Tone="{Binding DeviceDiagnostics.EqualizerApoStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
-                                   Content="{Binding DeviceDiagnostics.EqualizerApoStatusLabel}" />
+                                   Tone="{Binding DeviceDiagnostics.DspBackendStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
+                                   Content="{Binding DeviceDiagnostics.DspBackendStatusLabel}" />
               <Button Grid.Column="2"
                       Classes="secondary compact"
-                      Content="Install APO"
-                      IsVisible="{Binding DeviceDiagnostics.ShowInstallEqualizerApoButton}"
-                      Command="{Binding DeviceDiagnostics.OpenEqualizerApoDownloadCommand}" />
+                      Content="{Binding DeviceDiagnostics.InstallDspBackendLabel}"
+                      IsVisible="{Binding DeviceDiagnostics.ShowInstallDspBackendButton}"
+                      Command="{Binding DeviceDiagnostics.OpenDspBackendDownloadCommand}" />
             </Grid>
           </Border>
 
-          <!-- Check 2: Playback & Capture Hooks (config.txt includes) -->
+          <!-- Check 2: DSP Configuration Hooks (only when required by backend) -->
           <Border Background="{DynamicResource BgGraphWell}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
                   CornerRadius="{DynamicResource RadiusControl}"
-                  Padding="12,10">
+                  Padding="12,10"
+                  IsVisible="{Binding DeviceDiagnostics.RequiresDspConfigLink}">
             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
               <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                <TextBlock Classes="label-text" Text="Playback &amp; Capture Hooks" />
+                <TextBlock Classes="label-text" Text="{Binding DeviceDiagnostics.DspConfigLinkLabel}" />
                 <TextBlock Classes="metric-sm"
-                           Text="ungenuity_playback.txt &amp; ungenuity_mic.txt"
+                           Text="{Binding DeviceDiagnostics.DspConfigLinkDetails}"
                            TextTrimming="CharacterEllipsis" />
               </StackPanel>
               <controls:StatusPill Grid.Column="1"
                                    Classes="compact"
-                                   Tone="{Binding DeviceDiagnostics.MasterIncludesStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
-                                   Content="{Binding DeviceDiagnostics.MasterIncludesStatusLabel}" />
+                                   Tone="{Binding DeviceDiagnostics.DspConfigLinkStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
+                                   Content="{Binding DeviceDiagnostics.DspConfigLinkStatusLabel}" />
               <Button Grid.Column="2"
                       Classes="primary compact"
                       Content="Fix Includes"
-                      IsVisible="{Binding DeviceDiagnostics.ShowAddIncludesButton}"
-                      Command="{Binding DeviceDiagnostics.AddMasterConfigIncludesCommand}" />
+                      IsVisible="{Binding DeviceDiagnostics.ShowLinkDspConfigButton}"
+                      Command="{Binding DeviceDiagnostics.LinkDspConfigCommand}" />
             </Grid>
           </Border>
 
-          <!-- Check 3: RNNoise VST2 Plugin -->
+          <!-- Check 3: Mic Noise Suppression Plugin -->
           <Border Background="{DynamicResource BgGraphWell}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
@@ -382,40 +384,42 @@
                   Padding="12,10">
             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
               <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                <TextBlock Classes="label-text" Text="RNNoise VST2 Plugin" />
+                <TextBlock Classes="label-text" Text="{Binding DeviceDiagnostics.MicNoiseSuppressionLabel}" />
                 <TextBlock Classes="metric-sm"
-                           Text="{Binding DeviceDiagnostics.RnNoisePluginPathDisplay}"
-                           ToolTip.Tip="{Binding DeviceDiagnostics.RnNoisePluginPathDisplay}"
+                           Text="{Binding DeviceDiagnostics.MicNoiseSuppressionPluginPathDisplay}"
+                           ToolTip.Tip="{Binding DeviceDiagnostics.MicNoiseSuppressionPluginPathDisplay}"
                            TextTrimming="CharacterEllipsis" />
               </StackPanel>
               <controls:StatusPill Grid.Column="1"
                                    Classes="compact"
-                                   Tone="{Binding DeviceDiagnostics.RnNoiseStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
-                                   Content="{Binding DeviceDiagnostics.RnNoiseStatusLabel}" />
+                                   Tone="{Binding DeviceDiagnostics.MicNoiseSuppressionStatusTone, Converter={StaticResource PrerequisiteToneConverter}}"
+                                   Content="{Binding DeviceDiagnostics.MicNoiseSuppressionStatusLabel}" />
             </Grid>
           </Border>
 
-          <!-- Check 4: SoundVolumeView.exe -->
+          <!-- Check 4: Spatial Audio Helper Tool (only when backend uses one) -->
           <Border Background="{DynamicResource BgGraphWell}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
                   CornerRadius="{DynamicResource RadiusControl}"
-                  Padding="12,10">
+                  Padding="12,10"
+                  IsVisible="{Binding DeviceDiagnostics.SupportsSpatialTool}">
             <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
               <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
-                <TextBlock Classes="label-text" Text="SoundVolumeView.exe" />
+                <TextBlock Classes="label-text" Text="{Binding DeviceDiagnostics.SpatialToolLabel}" />
                 <TextBlock Classes="metric-sm"
-                           Text="{Binding DeviceDiagnostics.SoundVolumeViewPathDisplay}"
-                           ToolTip.Tip="{Binding DeviceDiagnostics.SoundVolumeViewPathDisplay}"
+                           Text="{Binding DeviceDiagnostics.SpatialToolPathDisplay}"
+                           ToolTip.Tip="{Binding DeviceDiagnostics.SpatialToolPathDisplay}"
                            TextTrimming="CharacterEllipsis" />
               </StackPanel>
               <controls:StatusPill Grid.Column="1"
                                    Classes="compact"
-                                   Tone="{Binding DeviceDiagnostics.IsSoundVolumeViewAvailable, Converter={StaticResource BoolToPrereqToneConverter}}"
-                                   Content="{Binding DeviceDiagnostics.SoundVolumeViewStatusLabel}" />
+                                   Tone="{Binding DeviceDiagnostics.IsSpatialToolAvailable, Converter={StaticResource BoolToPrereqToneConverter}}"
+                                   Content="{Binding DeviceDiagnostics.SpatialToolStatusLabel}" />
               <Button Grid.Column="2"
                       Classes="secondary compact"
-                      Command="{Binding DeviceDiagnostics.BrowseSoundVolumeViewCommand}">
+                      IsVisible="{Binding DeviceDiagnostics.ShowBrowseSpatialToolButton}"
+                      Command="{Binding DeviceDiagnostics.BrowseSpatialToolCommand}">
                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                   <Viewbox Width="13"
                            Height="13"
@@ -454,21 +458,26 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
 
-          <!-- Concise Windows Audio Checklist -->
+          <!-- Backend-Provided Audio Checklist -->
           <Border Background="{DynamicResource BgGraphWell}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
                   CornerRadius="{DynamicResource RadiusControl}"
                   Padding="14,12"
-                  Margin="0,2,0,0">
+                  Margin="0,2,0,0"
+                  IsVisible="{Binding DeviceDiagnostics.HasChecklist}">
             <StackPanel Spacing="6">
-              <TextBlock Classes="card-header" Text="WINDOWS AUDIO CHECKLIST" />
-              <TextBlock Classes="secondary-text"
-                         TextWrapping="Wrap"
-                         Text="• Set your headset Microphone format to 48,000 Hz in Windows Sound settings (required by RNNoise VST2)." />
-              <TextBlock Classes="secondary-text"
-                         TextWrapping="Wrap"
-                         Text="• Keep Audio Enhancements set to Device Default Effects on both Playback and Microphone endpoints." />
+              <TextBlock Classes="card-header" Text="{Binding DeviceDiagnostics.ChecklistTitle}" />
+              <ItemsControl ItemsSource="{Binding DeviceDiagnostics.ChecklistItems}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="x:String">
+                    <TextBlock Classes="secondary-text"
+                               TextWrapping="Wrap"
+                               Margin="0,0,0,4"
+                               Text="{Binding}" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
             </StackPanel>
           </Border>
 

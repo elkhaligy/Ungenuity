@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Ungenuity.Core.Interfaces;
@@ -49,7 +48,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
 
     public Action<string, string, bool>? StatusReporter { get; set; }
 
-    public Action<string>? ApoMissingReporter { get; set; }
+    public Action<string>? DspBackendMissingReporter { get; set; }
 
     [ObservableProperty]
     public partial double MicVolumePercent { get; set; }
@@ -140,7 +139,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
     public string MicMuteSourceNote => IsHardwareMicMuted
         ? "Muted on headset boom/button — unmute on the headset to transmit."
         : IsMicMuted
-            ? "Muted in Windows capture endpoint."
+            ? "Muted in system capture endpoint."
             : "Microphone input is live and unmuted.";
 
     public string HighPassStatusLabel => HighPassEnabled ? HighPassHzDisplay : "Off";
@@ -572,7 +571,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
                 }
             });
         }
-        catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or ObjectDisposedException)
+        catch (Exception ex) when (ex is AudioBackendException or InvalidCastException or InvalidOperationException or ObjectDisposedException)
         {
             _dispatcher.Invoke(() =>
             {
@@ -637,14 +636,15 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
 
         if (!result.Succeeded)
         {
-            if (result.IsApoMissing)
+            if (result.IsDspBackendMissing)
             {
-                _dispatcher.Invoke(() => ApoMissingReporter?.Invoke(result.RequiredFeatureName ?? "Microphone DSP"));
+                _dispatcher.Invoke(() => DspBackendMissingReporter?.Invoke(result.RequiredFeatureName ?? "Microphone DSP"));
             }
             else
             {
+                string backendName = string.IsNullOrWhiteSpace(result.DspBackendName) ? "Audio DSP" : result.DspBackendName;
                 ReportStatus(
-                    "Equalizer APO Write Failed",
+                    $"{backendName} Write Failed",
                     result.ErrorMessage ?? "Unable to write microphone DSP config.",
                     isError: true);
             }
@@ -657,7 +657,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
         {
             await _audioEndpointService.SetMasterVolumeAsync(endpointId, scalar).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or COMException or InvalidCastException or ObjectDisposedException)
+        catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
         {
             ReportStatus("Microphone Volume Error", ex.Message, isError: true);
         }
@@ -669,7 +669,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
         {
             await _audioEndpointService.SetMuteAsync(endpointId, muted).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or COMException or InvalidCastException or ObjectDisposedException)
+        catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
         {
             ReportStatus("Microphone Mute Error", ex.Message, isError: true);
         }
