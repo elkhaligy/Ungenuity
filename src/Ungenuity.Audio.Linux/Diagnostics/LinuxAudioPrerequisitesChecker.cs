@@ -50,6 +50,7 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
         string? pipewirePath = _processRunner.FindExecutable(PipeWireDspConfigWriter.PipeWireExecutable);
         string? pwDumpPath = _processRunner.FindExecutable(PipeWireEndpointService.PwDumpExecutable);
         string? wpctlPath = _processRunner.FindExecutable(PipeWireEndpointService.WpctlExecutable);
+        string? pwCliPath = _processRunner.FindExecutable(PipeWireDspConfigWriter.PwCliExecutable);
 
         bool toolsPresent = pipewirePath is not null && pwDumpPath is not null && wpctlPath is not null;
         bool runtimeActive = false;
@@ -59,6 +60,7 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
         }
 
         bool isPipeWireReady = toolsPresent && runtimeActive;
+        bool hasPwCli = pwCliPath is not null;
         if (!toolsPresent)
         {
             var missingTools = new List<string>(3);
@@ -75,6 +77,13 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
         {
             string message =
                 "PipeWire tools were found, but no active PipeWire user daemon socket was detected. Start your PipeWire user session to enable audio endpoint and DSP control.";
+            warnings.Add(message);
+            detailedWarnings.Add(new AudioDiagnosticWarning(message, IsOptionalWhenDspUnused: true));
+        }
+        else if (!hasPwCli)
+        {
+            const string message =
+                "PipeWire CLI tool 'pw-cli' was not found. Live click-free EQ and mic DSP updates will fall back to restarting the PipeWire filter-chain.";
             warnings.Add(message);
             detailedWarnings.Add(new AudioDiagnosticWarning(message, IsOptionalWhenDspUnused: true));
         }
@@ -117,7 +126,9 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
             DiagnosticsSectionTitle = "AUDIO ENGINE & PIPEWIRE",
             RequiresDspConfigLink = false,
             DspConfigLinkLabel = "PipeWire Filter-Chain",
-            DspConfigLinkDetails = "App-managed standalone pipewire -c processes (system daemon untouched).",
+            DspConfigLinkDetails = hasPwCli
+                ? "App-managed standalone pipewire -c processes with live pw-cli updates (system daemon untouched)."
+                : "App-managed standalone pipewire -c processes (pw-cli missing; updates restart filter-chain).",
             MicNoiseSuppressionLabel = "RNNoise LADSPA Plugin",
             MicNoiseSuppressionDescription =
                 "Real-time neural voice isolation via PipeWire LADSPA (librnnoise_ladspa.so, 48 kHz mono).",

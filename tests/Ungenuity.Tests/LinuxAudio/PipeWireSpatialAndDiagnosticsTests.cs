@@ -122,6 +122,24 @@ public sealed class PipeWireSpatialAndDiagnosticsTests : IDisposable
         Assert.False(missingStatus.IsDspBackendReady);
         Assert.False(missingStatus.IsSpatialToolAvailable);
         Assert.Contains(missingStatus.GetEffectiveWarnings(), w => w.Message.Contains("PipeWire tools missing") && w.IsOptionalWhenDspUnused);
+
+        // Missing pw-cli only -> backend remains ready with informational optional warning.
+        var noPwCliRunner = new FakeLinuxProcessRunner
+        {
+            ExecutableResolver = exe => exe == PipeWireDspConfigWriter.PwCliExecutable
+                ? null
+                : $"/usr/bin/{exe}",
+        };
+        var noPwCliChecker = new LinuxAudioPrerequisitesChecker(
+            noPwCliRunner,
+            fileExists: p => p is "/usr/lib/ladspa/librnnoise_ladspa.so" or LinuxAudioPrerequisitesChecker.SystemUdevRulePath,
+            pathExists: p => p.EndsWith("pipewire-0", StringComparison.Ordinal),
+            environmentVariableReader: name => name == "XDG_RUNTIME_DIR" ? "/run/user/1000" : null);
+
+        AudioDiagnosticStatus noPwCliStatus = noPwCliChecker.Check();
+        Assert.True(noPwCliStatus.IsDspBackendReady);
+        Assert.Contains(noPwCliStatus.GetEffectiveWarnings(), w => w.Message.Contains("pw-cli", StringComparison.Ordinal) && w.IsOptionalWhenDspUnused);
+        Assert.Contains("pw-cli missing", noPwCliStatus.DspConfigLinkDetails, StringComparison.Ordinal);
     }
 
     [Fact]

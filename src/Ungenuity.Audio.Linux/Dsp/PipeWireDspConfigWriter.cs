@@ -13,6 +13,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
 {
     public const string PipeWireExecutable = "pipewire";
     public const string WpctlExecutable = "wpctl";
+    public const string PwCliExecutable = "pw-cli";
     public const string PlaybackConfigFileName = "ungenuity-playback.conf";
     public const string MicConfigFileName = "ungenuity-mic.conf";
     public const string PlaybackVirtualSinkNodeName = "ungenuity.playback.eq";
@@ -59,11 +60,15 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
 
     private IManagedLinuxProcess? _playbackProcess;
     private string? _lastPlaybackConfigContent;
+    private PlaybackTopologyKey? _activePlaybackTopology;
+    private int? _cachedPlaybackNodeId;
     private bool _switchedDefaultToVirtualSink;
     private string? _previousHardwareSinkNodeName;
 
     private IManagedLinuxProcess? _micProcess;
     private string? _lastMicConfigContent;
+    private MicTopologyKey? _activeMicTopology;
+    private int? _cachedMicNodeId;
 
     private bool _hasAppliedPlayback;
     private EqProfile _lastEqProfile = EqProfile.CreateFlat();
@@ -253,38 +258,48 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     public string? BuildPlaybackConfigContent(
         EqProfile eqProfile,
         SpatialMode spatialMode = SpatialMode.Off,
-        string? heSuViWavPath = null)
+        string? heSuViWavPath = null) =>
+        BuildPlaybackConfigContentCore(
+            eqProfile,
+            spatialMode,
+            heSuViWavPath,
+            allowFlatWhenActive: false,
+            out _,
+            out _,
+            out _);
+
+    private string? BuildPlaybackConfigContentCore(
+        EqProfile eqProfile,
+        SpatialMode spatialMode,
+        string? heSuViWavPath,
+        bool allowFlatWhenActive,
+        out PlaybackTopologyKey? topologyKey,
+        out double effectivePreampDb,
+        out EqBand[]? fixedBands)
     {
         ArgumentNullException.ThrowIfNull(eqProfile);
 
         bool eqActive = DspRequirementPolicy.HasNonFlatEq(eqProfile);
-        int? wavChannels = null;
-        string? resolvedWavPath = null;
+        ResolveHeSuViWav(spatialMode, heSuViWavPath, out string? resolvedWavPath, out int? wavChannels);
 
-        if (spatialMode == SpatialMode.HeSuVi && !string.IsNullOrWhiteSpace(heSuViWavPath))
+        if (!eqActive && wavChannels is null && !allowFlatWhenActive)
         {
-            string trimmedPath = heSuViWavPath.Trim();
-            int? detectedChannels = _wavChannelCountReader(trimmedPath);
-            if (detectedChannels is 14 or 2)
-            {
-                wavChannels = detectedChannels;
-                resolvedWavPath = trimmedPath;
-            }
-        }
-
-        if (!eqActive && wavChannels is null)
-        {
+            topologyKey = null;
+            effectivePreampDb = 0.0;
+            fixedBands = null;
             return null;
         }
 
-        double maxPositiveBandDb = eqProfile.Bands.Count > 0
-            ? Math.Max(0.0, eqProfile.Bands.Max(static b => b.GainDb))
-            : 0.0;
-        double effectivePreampDb = eqProfile.PreampDb - maxPositiveBandDb;
-        List<EqBand> activeBands = eqProfile.Bands
-            .OrderBy(static b => b.FrequencyHz)
-            .Where(static b => Math.Abs(b.GainDb) >= ZeroEpsilon)
-            .ToList();
+        fixedBands = NormalizeFixedTenBands(eqProfile);
+        double maxPositiveBandDb = fixedBands.Max(static b => Math.Max(0.0, b.GainDb));
+        effectivePreampDb = eqProfile.PreampDb - maxPositiveBandDb;
+
+        topologyKey = new PlaybackTopologyKey(
+            TargetHardwareNodeName: _resolvedPlaybackNodeName,
+            EndpointNameToken: _audioTarget.EndpointNameToken,
+            HeSuViActive: wavChannels is 14 or 2,
+            ResolvedWavPath: resolvedWavPath,
+            WavChannels: wavChannels);
 
         string modelName = EscapeSpaString(_audioTarget.EndpointNameToken);
         string nodeDescription = $"Ungenuity ({modelName})";
@@ -300,15 +315,15 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
 
         if (wavChannels == 14 && resolvedWavPath is not null)
         {
-            AppendHeSuVi14Graph(sb, resolvedWavPath, eqActive, effectivePreampDb, activeBands);
+            AppendHeSuVi14Graph(sb, resolvedWavPath, effectivePreampDb, fixedBands);
         }
         else if (wavChannels == 2 && resolvedWavPath is not null)
         {
-            AppendStereoConvolverGraph(sb, resolvedWavPath, eqActive, effectivePreampDb, activeBands);
+            AppendStereoConvolverGraph(sb, resolvedWavPath, effectivePreampDb, fixedBands);
         }
         else
         {
-            AppendEqOnlyGraph(sb, effectivePreampDb, activeBands);
+            AppendEqOnlyGraph(sb, effectivePreampDb, fixedBands);
         }
 
         sb.Append("            }\n");
@@ -346,21 +361,58 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         return sb.ToString();
     }
 
-    public string? BuildMicConfigContent(MicDspSettings micSettings, string? rnNoisePluginPath)
+    public string? BuildMicConfigContent(MicDspSettings micSettings, string? rnNoisePluginPath) =>
+        BuildMicConfigContentCore(
+            micSettings,
+            rnNoisePluginPath,
+            out _,
+            out _,
+            out _);
+
+    private string? BuildMicConfigContentCore(
+        MicDspSettings micSettings,
+        string? rnNoisePluginPath,
+        out MicTopologyKey? topologyKey,
+        out bool rnNoiseActive,
+        out double effectiveHpfHz)
     {
         ArgumentNullException.ThrowIfNull(micSettings);
+
+        rnNoiseActive = micSettings.RnNoiseEnabled && !string.IsNullOrWhiteSpace(rnNoisePluginPath);
+        bool hpfActive = micSettings.HighPassEnabled && micSettings.HighPassHz > 0;
+        bool anyToneOrGainActive =
+            Math.Abs(micSettings.LowGainDb) >= ZeroEpsilon ||
+            Math.Abs(micSettings.MidGainDb) >= ZeroEpsilon ||
+            Math.Abs(micSettings.HighGainDb) >= ZeroEpsilon ||
+            Math.Abs(micSettings.GainDb) >= ZeroEpsilon;
+
+        if (!rnNoiseActive && !hpfActive && !anyToneOrGainActive)
+        {
+            topologyKey = null;
+            effectiveHpfHz = 0.0;
+            return null;
+        }
+
+        string? normalizedPluginPath = rnNoiseActive ? rnNoisePluginPath!.Trim() : null;
+        effectiveHpfHz = hpfActive ? micSettings.HighPassHz : 0.0;
+
+        topologyKey = new MicTopologyKey(
+            TargetCaptureNodeName: _resolvedCaptureNodeName,
+            EndpointNameToken: _audioTarget.EndpointNameToken,
+            RnNoiseActive: rnNoiseActive,
+            ResolvedRnNoisePath: normalizedPluginPath);
 
         var stages = new List<(string InputPort, string OutputPort)>(6);
         var nodeLines = new List<string>(6);
 
         // Stage 1: RNNoise LADSPA (only when enabled and .so exists)
-        if (micSettings.RnNoiseEnabled && !string.IsNullOrWhiteSpace(rnNoisePluginPath))
+        if (rnNoiseActive && normalizedPluginPath is not null)
         {
             nodeLines.Add(
                 "                    {\n" +
                 "                        type    = ladspa\n" +
                 "                        name    = rnnoise\n" +
-                $"                        plugin  = \"{EscapeSpaString(rnNoisePluginPath.Trim())}\"\n" +
+                $"                        plugin  = \"{EscapeSpaString(normalizedPluginPath)}\"\n" +
                 "                        label   = noise_suppressor_mono\n" +
                 "                        control = {\n" +
                 $"                            \"VAD Threshold (%)\" = {FormatInvariant(DefaultVadThresholdPercent)}\n" +
@@ -369,39 +421,26 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             stages.Add(("rnnoise:Input", "rnnoise:Output"));
         }
 
-        // Stage 2: High-Pass Filter
-        if (micSettings.HighPassEnabled && micSettings.HighPassHz > 0)
-        {
-            nodeLines.Add(FormatBiquadNode(
-                name: "mic_hpf",
-                label: "bq_highpass",
-                freqHz: micSettings.HighPassHz,
-                qFactor: 0.707,
-                gainDb: null));
-            stages.Add(("mic_hpf:In", "mic_hpf:Out"));
-        }
+        // Stage 2: High-Pass Filter (kept in graph with Freq = 0 when bypassed while mic DSP is active)
+        nodeLines.Add(FormatBiquadNode(
+            name: "mic_hpf",
+            label: "bq_highpass",
+            freqHz: effectiveHpfHz,
+            qFactor: 0.707,
+            gainDb: null));
+        stages.Add(("mic_hpf:In", "mic_hpf:Out"));
 
-        // Stage 3: 3-Band Voice EQ (120 Hz, 1000 Hz, 6000 Hz; Q = 1.0; non-zero only)
-        AppendMicPeakingStageIfNonZero(nodeLines, stages, "mic_eq_low", MicDspSettings.LowBandFrequencyHz, micSettings.LowGainDb);
-        AppendMicPeakingStageIfNonZero(nodeLines, stages, "mic_eq_mid", MicDspSettings.MidBandFrequencyHz, micSettings.MidGainDb);
-        AppendMicPeakingStageIfNonZero(nodeLines, stages, "mic_eq_high", MicDspSettings.HighBandFrequencyHz, micSettings.HighGainDb);
+        // Stage 3: Fixed 3-Band Voice EQ (120 Hz, 1000 Hz, 6000 Hz; Q = 1.0)
+        nodeLines.Add(FormatBiquadNode("mic_eq_low", "bq_peaking", MicDspSettings.LowBandFrequencyHz, 1.0, micSettings.LowGainDb));
+        stages.Add(("mic_eq_low:In", "mic_eq_low:Out"));
+        nodeLines.Add(FormatBiquadNode("mic_eq_mid", "bq_peaking", MicDspSettings.MidBandFrequencyHz, 1.0, micSettings.MidGainDb));
+        stages.Add(("mic_eq_mid:In", "mic_eq_mid:Out"));
+        nodeLines.Add(FormatBiquadNode("mic_eq_high", "bq_peaking", MicDspSettings.HighBandFrequencyHz, 1.0, micSettings.HighGainDb));
+        stages.Add(("mic_eq_high:In", "mic_eq_high:Out"));
 
-        // Stage 4: Mic Preamp (non-zero only)
-        if (Math.Abs(micSettings.GainDb) >= ZeroEpsilon)
-        {
-            nodeLines.Add(FormatBiquadNode(
-                name: "mic_preamp",
-                label: "bq_highshelf",
-                freqHz: 0.0,
-                qFactor: 1.0,
-                gainDb: micSettings.GainDb));
-            stages.Add(("mic_preamp:In", "mic_preamp:Out"));
-        }
-
-        if (stages.Count == 0)
-        {
-            return null;
-        }
+        // Stage 4: Fixed Mic Preamp
+        nodeLines.Add(FormatBiquadNode("mic_preamp", "bq_highshelf", 0.0, 1.0, micSettings.GainDb));
+        stages.Add(("mic_preamp:In", "mic_preamp:Out"));
 
         string modelName = EscapeSpaString(_audioTarget.EndpointNameToken);
         string nodeDescription = $"Ungenuity Mic ({modelName})";
@@ -421,19 +460,16 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         }
         sb.Append("                ]\n");
 
-        if (stages.Count > 1)
+        sb.Append("                links = [\n");
+        for (int i = 0; i < stages.Count - 1; i++)
         {
-            sb.Append("                links = [\n");
-            for (int i = 0; i < stages.Count - 1; i++)
-            {
-                sb.Append("                    { output = \"")
-                    .Append(stages[i].OutputPort)
-                    .Append("\" input = \"")
-                    .Append(stages[i + 1].InputPort)
-                    .Append("\" }\n");
-            }
-            sb.Append("                ]\n");
+            sb.Append("                    { output = \"")
+                .Append(stages[i].OutputPort)
+                .Append("\" input = \"")
+                .Append(stages[i + 1].InputPort)
+                .Append("\" }\n");
         }
+        sb.Append("                ]\n");
 
         sb.Append("                inputs  = [ \"").Append(stages[0].InputPort).Append("\" ]\n");
         sb.Append("                outputs = [ \"").Append(stages[^1].OutputPort).Append("\" ]\n");
@@ -479,7 +515,11 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             StopPlaybackProcessAndRestoreDefaultLocked();
             StopManagedProcess(ref _micProcess);
             _lastPlaybackConfigContent = null;
+            _activePlaybackTopology = null;
+            _cachedPlaybackNodeId = null;
             _lastMicConfigContent = null;
+            _activeMicTopology = null;
+            _cachedMicNodeId = null;
         }
         finally
         {
@@ -499,34 +539,96 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _lastSpatialMode = spatialMode;
         _lastHeSuViWavPath = heSuViWavPath;
 
-        string? content = BuildPlaybackConfigContent(eqProfile, spatialMode, heSuViWavPath);
-        if (content is null)
+        ResolveHeSuViWav(spatialMode, heSuViWavPath, out string? resolvedWavPath, out int? wavChannels);
+        var nextTopology = new PlaybackTopologyKey(
+            TargetHardwareNodeName: _resolvedPlaybackNodeName,
+            EndpointNameToken: _audioTarget.EndpointNameToken,
+            HeSuViActive: wavChannels is 14 or 2,
+            ResolvedWavPath: resolvedWavPath,
+            WavChannels: wavChannels);
+
+        bool isRunning = IsProcessRunning(_playbackProcess);
+        if (!isRunning)
+        {
+            _cachedPlaybackNodeId = null;
+            _activePlaybackTopology = null;
+        }
+
+        bool sameTopology = isRunning && Equals(_activePlaybackTopology, nextTopology);
+
+        string? content = BuildPlaybackConfigContentCore(
+            eqProfile,
+            spatialMode,
+            heSuViWavPath,
+            allowFlatWhenActive: sameTopology,
+            out PlaybackTopologyKey? resolvedTopology,
+            out double effectivePreampDb,
+            out EqBand[]? fixedBands);
+
+        if (content is null || resolvedTopology is null || fixedBands is null)
         {
             _lastPlaybackConfigContent = null;
+            _activePlaybackTopology = null;
+            _cachedPlaybackNodeId = null;
             await StopPlaybackProcessAndRestoreDefaultAsyncLocked(cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        if (IsProcessRunning(_playbackProcess) &&
-            string.Equals(_lastPlaybackConfigContent, content, StringComparison.Ordinal))
+        if (sameTopology && string.Equals(_lastPlaybackConfigContent, content, StringComparison.Ordinal))
         {
             return;
         }
 
         await LinuxAtomicFileWriter.WriteAllTextAsync(PlaybackConfigPath, content, cancellationToken)
             .ConfigureAwait(false);
-        _lastPlaybackConfigContent = content;
+
+        if (sameTopology)
+        {
+            string propsPayload = BuildPlaybackPropsPayload(
+                isConvolverStereoDualChain: resolvedTopology.WavChannels is 14 or 2,
+                effectivePreampDb,
+                fixedBands);
+
+            int? nodeId = _cachedPlaybackNodeId;
+            if (!nodeId.HasValue)
+            {
+                nodeId = await TryResolveVirtualNodeIdViaPwDumpAsync(PlaybackVirtualSinkNodeName, cancellationToken)
+                    .ConfigureAwait(false);
+                _cachedPlaybackNodeId = nodeId;
+            }
+
+            if (nodeId.HasValue &&
+                await TryPushLivePropsAsync(nodeId.Value, propsPayload, cancellationToken).ConfigureAwait(false))
+            {
+                _lastPlaybackConfigContent = content;
+                return;
+            }
+
+            _cachedPlaybackNodeId = null;
+        }
 
         StopManagedProcess(ref _playbackProcess);
+        _cachedPlaybackNodeId = null;
+        _activePlaybackTopology = null;
 
         string pipewireExe = _processRunner.FindExecutable(PipeWireExecutable) ?? PipeWireExecutable;
         _playbackProcess = StartPipeWireFilterChain(pipewireExe, PlaybackConfigPath);
+        _lastPlaybackConfigContent = content;
+        _activePlaybackTopology = resolvedTopology;
 
         if (!string.IsNullOrWhiteSpace(_resolvedPlaybackNodeName))
         {
             _previousHardwareSinkNodeName = _resolvedPlaybackNodeName;
-            bool switched = await TrySetDefaultSinkByNodeNameAsync(PlaybackVirtualSinkNodeName, cancellationToken)
-                .ConfigureAwait(false);
+            (bool switched, int? virtualNodeId) = await TrySetDefaultSinkByNodeNameAsync(
+                PlaybackVirtualSinkNodeName,
+                bypassEndpointCache: true,
+                cancellationToken).ConfigureAwait(false);
+
+            if (virtualNodeId.HasValue)
+            {
+                _cachedPlaybackNodeId = virtualNodeId;
+            }
+
             if (switched)
             {
                 _switchedDefaultToVirtualSink = true;
@@ -537,28 +639,68 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private async Task ApplyMicDspLockedAsync(MicDspSettings micSettings, CancellationToken cancellationToken)
     {
         string? rnNoisePluginPath = micSettings.RnNoiseEnabled ? ResolveRnNoisePluginPath() : null;
-        string? content = BuildMicConfigContent(micSettings, rnNoisePluginPath);
-        if (content is null)
+        string? content = BuildMicConfigContentCore(
+            micSettings,
+            rnNoisePluginPath,
+            out MicTopologyKey? resolvedTopology,
+            out bool rnNoiseActive,
+            out double effectiveHpfHz);
+
+        if (content is null || resolvedTopology is null)
         {
             _lastMicConfigContent = null;
+            _activeMicTopology = null;
+            _cachedMicNodeId = null;
             StopManagedProcess(ref _micProcess);
             return;
         }
 
-        if (IsProcessRunning(_micProcess) &&
-            string.Equals(_lastMicConfigContent, content, StringComparison.Ordinal))
+        bool isRunning = IsProcessRunning(_micProcess);
+        if (!isRunning)
+        {
+            _cachedMicNodeId = null;
+            _activeMicTopology = null;
+        }
+
+        bool sameTopology = isRunning && Equals(_activeMicTopology, resolvedTopology);
+        if (sameTopology && string.Equals(_lastMicConfigContent, content, StringComparison.Ordinal))
         {
             return;
         }
 
         await LinuxAtomicFileWriter.WriteAllTextAsync(MicConfigPath, content, cancellationToken)
             .ConfigureAwait(false);
-        _lastMicConfigContent = content;
+
+        if (sameTopology)
+        {
+            string propsPayload = BuildMicPropsPayload(rnNoiseActive, effectiveHpfHz, micSettings);
+
+            int? nodeId = _cachedMicNodeId;
+            if (!nodeId.HasValue)
+            {
+                nodeId = await TryResolveVirtualNodeIdViaPwDumpAsync(MicVirtualSourceNodeName, cancellationToken)
+                    .ConfigureAwait(false);
+                _cachedMicNodeId = nodeId;
+            }
+
+            if (nodeId.HasValue &&
+                await TryPushLivePropsAsync(nodeId.Value, propsPayload, cancellationToken).ConfigureAwait(false))
+            {
+                _lastMicConfigContent = content;
+                return;
+            }
+
+            _cachedMicNodeId = null;
+        }
 
         StopManagedProcess(ref _micProcess);
+        _cachedMicNodeId = null;
+        _activeMicTopology = null;
 
         string pipewireExe = _processRunner.FindExecutable(PipeWireExecutable) ?? PipeWireExecutable;
         _micProcess = StartPipeWireFilterChain(pipewireExe, MicConfigPath);
+        _lastMicConfigContent = content;
+        _activeMicTopology = resolvedTopology;
     }
 
     private IManagedLinuxProcess StartPipeWireFilterChain(string pipewireExe, string configPath)
@@ -576,10 +718,12 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private async Task StopPlaybackProcessAndRestoreDefaultAsyncLocked(CancellationToken cancellationToken)
     {
         StopManagedProcess(ref _playbackProcess);
+        _activePlaybackTopology = null;
+        _cachedPlaybackNodeId = null;
 
         if (_switchedDefaultToVirtualSink && !string.IsNullOrWhiteSpace(_previousHardwareSinkNodeName))
         {
-            await TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, cancellationToken)
+            await TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, bypassEndpointCache: false, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -589,12 +733,14 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private void StopPlaybackProcessAndRestoreDefaultLocked()
     {
         StopManagedProcess(ref _playbackProcess);
+        _activePlaybackTopology = null;
+        _cachedPlaybackNodeId = null;
 
         if (_switchedDefaultToVirtualSink && !string.IsNullOrWhiteSpace(_previousHardwareSinkNodeName))
         {
             try
             {
-                Task.Run(() => TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, CancellationToken.None))
+                Task.Run(() => TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, bypassEndpointCache: false, CancellationToken.None))
                     .Wait(TimeSpan.FromSeconds(1));
             }
             catch
@@ -606,17 +752,21 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _switchedDefaultToVirtualSink = false;
     }
 
-    private async Task<bool> TrySetDefaultSinkByNodeNameAsync(string nodeName, CancellationToken cancellationToken)
+    private async Task<(bool Switched, int? NodeId)> TrySetDefaultSinkByNodeNameAsync(
+        string nodeName,
+        bool bypassEndpointCache,
+        CancellationToken cancellationToken)
     {
+        int? nodeId = null;
         try
         {
-            int? nodeId = _endpointService is not null
+            nodeId = !bypassEndpointCache && _endpointService is not null
                 ? await _endpointService.TryResolveNodeIdAsync(nodeName, cancellationToken).ConfigureAwait(false)
                 : await ResolveNodeIdViaPwDumpAsync(nodeName, cancellationToken).ConfigureAwait(false);
 
             if (!nodeId.HasValue)
             {
-                return false;
+                return (false, null);
             }
 
             string wpctlExe = _processRunner.FindExecutable(WpctlExecutable) ?? WpctlExecutable;
@@ -626,9 +776,60 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
                 timeout: TimeSpan.FromSeconds(2),
                 cancellationToken).ConfigureAwait(false);
 
-            return result.ExitCode == 0;
+            return (result.ExitCode == 0, nodeId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException or AudioBackendException or OperationCanceledException)
+        {
+            return (false, nodeId);
+        }
+    }
+
+    private async Task<int?> TryResolveVirtualNodeIdViaPwDumpAsync(string nodeName, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ResolveNodeIdViaPwDumpAsync(nodeName, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException or AudioBackendException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> TryPushLivePropsAsync(
+        int nodeId,
+        string propsPayload,
+        CancellationToken cancellationToken)
+    {
+        string? pwCliExe = _processRunner.FindExecutable(PwCliExecutable);
+        if (pwCliExe is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            LinuxProcessResult result = await _processRunner.RunAsync(
+                pwCliExe,
+                ["s", nodeId.ToString(CultureInfo.InvariantCulture), "Props", propsPayload],
+                timeout: TimeSpan.FromSeconds(2),
+                cancellationToken).ConfigureAwait(false);
+
+            return result.ExitCode == 0;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException or OperationCanceledException)
         {
             return false;
         }
@@ -698,12 +899,128 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         sb.Append("    { name = libpipewire-module-adapter }\n");
     }
 
+    private void ResolveHeSuViWav(
+        SpatialMode spatialMode,
+        string? heSuViWavPath,
+        out string? resolvedWavPath,
+        out int? wavChannels)
+    {
+        resolvedWavPath = null;
+        wavChannels = null;
+
+        if (spatialMode == SpatialMode.HeSuVi && !string.IsNullOrWhiteSpace(heSuViWavPath))
+        {
+            string trimmedPath = heSuViWavPath.Trim();
+            int? detectedChannels = _wavChannelCountReader(trimmedPath);
+            if (detectedChannels is 14 or 2)
+            {
+                wavChannels = detectedChannels;
+                resolvedWavPath = trimmedPath;
+            }
+        }
+    }
+
+    private static EqBand[] NormalizeFixedTenBands(EqProfile eqProfile)
+    {
+        IReadOnlyList<double> canonicalFreqs = EqProfile.DefaultBandFrequenciesHz;
+        var result = new EqBand[canonicalFreqs.Count];
+
+        for (int i = 0; i < canonicalFreqs.Count; i++)
+        {
+            double freq = canonicalFreqs[i];
+            EqBand? match = null;
+            for (int j = 0; j < eqProfile.Bands.Count; j++)
+            {
+                EqBand candidate = eqProfile.Bands[j];
+                if (Math.Abs(candidate.FrequencyHz - freq) <= 0.5)
+                {
+                    match = candidate;
+                    break;
+                }
+            }
+
+            double gain = match is not null && Math.Abs(match.GainDb) >= ZeroEpsilon
+                ? match.GainDb
+                : 0.0;
+            double q = match is not null && match.QFactor > 0
+                ? match.QFactor
+                : 1.41;
+
+            result[i] = new EqBand(freq, gain, q);
+        }
+
+        return result;
+    }
+
+    private static string BuildPlaybackPropsPayload(
+        bool isConvolverStereoDualChain,
+        double effectivePreampDb,
+        IReadOnlyList<EqBand> fixedBands)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{ params = [ ");
+
+        if (isConvolverStereoDualChain)
+        {
+            AppendEqPropsParams(sb, "eq_L", effectivePreampDb, fixedBands);
+            AppendEqPropsParams(sb, "eq_R", effectivePreampDb, fixedBands);
+        }
+        else
+        {
+            AppendEqPropsParams(sb, "eq", effectivePreampDb, fixedBands);
+        }
+
+        sb.Append("] }");
+        return sb.ToString();
+    }
+
+    private static void AppendEqPropsParams(
+        StringBuilder sb,
+        string prefix,
+        double effectivePreampDb,
+        IReadOnlyList<EqBand> fixedBands)
+    {
+        sb.Append('"').Append(prefix).Append("_preamp:Gain\" ")
+            .Append(FormatSpaFloat(effectivePreampDb)).Append(' ');
+
+        for (int i = 0; i < fixedBands.Count; i++)
+        {
+            sb.Append('"').Append(prefix).Append("_band_")
+                .Append(i.ToString(CultureInfo.InvariantCulture))
+                .Append(":Gain\" ")
+                .Append(FormatSpaFloat(fixedBands[i].GainDb)).Append(' ');
+        }
+    }
+
+    private static string BuildMicPropsPayload(
+        bool rnNoiseActive,
+        double effectiveHpfHz,
+        MicDspSettings micSettings)
+    {
+        var sb = new StringBuilder();
+        sb.Append("{ params = [ ");
+
+        if (rnNoiseActive)
+        {
+            sb.Append("\"rnnoise:VAD Threshold (%)\" ")
+                .Append(FormatSpaFloat(DefaultVadThresholdPercent)).Append(' ');
+        }
+
+        sb.Append("\"mic_hpf:Freq\" ").Append(FormatSpaFloat(effectiveHpfHz)).Append(' ');
+        sb.Append("\"mic_eq_low:Gain\" ").Append(FormatSpaFloat(micSettings.LowGainDb)).Append(' ');
+        sb.Append("\"mic_eq_mid:Gain\" ").Append(FormatSpaFloat(micSettings.MidGainDb)).Append(' ');
+        sb.Append("\"mic_eq_high:Gain\" ").Append(FormatSpaFloat(micSettings.HighGainDb)).Append(' ');
+        sb.Append("\"mic_preamp:Gain\" ").Append(FormatSpaFloat(micSettings.GainDb)).Append(' ');
+        sb.Append("] }");
+        return sb.ToString();
+    }
+
     private static void AppendEqOnlyGraph(
         StringBuilder sb,
         double effectivePreampDb,
-        IReadOnlyList<EqBand> activeBands)
+        IReadOnlyList<EqBand> fixedBands)
     {
-        var chainNames = new List<string>(1 + activeBands.Count) { "eq_preamp" };
+        var chainNames = new List<string>(1 + fixedBands.Count) { "eq_preamp" };
         sb.Append("                nodes = [\n");
         sb.Append(FormatBiquadNode(
             name: "eq_preamp",
@@ -712,9 +1029,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             qFactor: 1.0,
             gainDb: effectivePreampDb)).Append('\n');
 
-        for (int i = 0; i < activeBands.Count; i++)
+        for (int i = 0; i < fixedBands.Count; i++)
         {
-            EqBand band = activeBands[i];
+            EqBand band = fixedBands[i];
             string nodeName = $"eq_band_{i}";
             chainNames.Add(nodeName);
             sb.Append(FormatBiquadNode(
@@ -727,30 +1044,26 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
 
         sb.Append("                ]\n");
 
-        if (chainNames.Count > 1)
+        sb.Append("                links = [\n");
+        for (int i = 0; i < chainNames.Count - 1; i++)
         {
-            sb.Append("                links = [\n");
-            for (int i = 0; i < chainNames.Count - 1; i++)
-            {
-                sb.Append("                    { output = \"")
-                    .Append(chainNames[i])
-                    .Append(":Out\" input = \"")
-                    .Append(chainNames[i + 1])
-                    .Append(":In\" }\n");
-            }
-            sb.Append("                ]\n");
+            sb.Append("                    { output = \"")
+                .Append(chainNames[i])
+                .Append(":Out\" input = \"")
+                .Append(chainNames[i + 1])
+                .Append(":In\" }\n");
         }
+        sb.Append("                ]\n");
     }
 
     private static void AppendHeSuVi14Graph(
         StringBuilder sb,
         string wavPath,
-        bool eqActive,
         double effectivePreampDb,
-        IReadOnlyList<EqBand> activeBands)
+        IReadOnlyList<EqBand> fixedBands)
     {
         string escapedWav = EscapeSpaString(wavPath);
-        var links = new List<string>(40);
+        var links = new List<string>(64);
 
         sb.Append("                nodes = [\n");
 
@@ -783,14 +1096,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         links.Add("{ output = \"copyLFE:Out\" input = \"mixL:In 8\" }");
         links.Add("{ output = \"copyLFE:Out\" input = \"mixR:In 8\" }");
 
-        string finalL = "mixL";
-        string finalR = "mixR";
-
-        if (eqActive)
-        {
-            finalL = AppendChannelEqChain(sb, links, "eq_L", "mixL", effectivePreampDb, activeBands);
-            finalR = AppendChannelEqChain(sb, links, "eq_R", "mixR", effectivePreampDb, activeBands);
-        }
+        // Always emit fixed 10-band EQ chains so slider edits and Bypass never alter graph topology.
+        string finalL = AppendChannelEqChain(sb, links, "eq_L", "mixL", effectivePreampDb, fixedBands);
+        string finalR = AppendChannelEqChain(sb, links, "eq_R", "mixR", effectivePreampDb, fixedBands);
 
         sb.Append("                ]\n");
         sb.Append("                links = [\n");
@@ -806,9 +1114,8 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private static void AppendStereoConvolverGraph(
         StringBuilder sb,
         string wavPath,
-        bool eqActive,
         double effectivePreampDb,
-        IReadOnlyList<EqBand> activeBands)
+        IReadOnlyList<EqBand> fixedBands)
     {
         string escapedWav = EscapeSpaString(wavPath);
         var links = new List<string>(24);
@@ -833,26 +1140,18 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         sb.Append("                        }\n");
         sb.Append("                    }\n");
 
-        string finalL = "conv_L";
-        string finalR = "conv_R";
-
-        if (eqActive)
-        {
-            finalL = AppendChannelEqChain(sb, links, "eq_L", "conv_L", effectivePreampDb, activeBands);
-            finalR = AppendChannelEqChain(sb, links, "eq_R", "conv_R", effectivePreampDb, activeBands);
-        }
+        // Always emit fixed 10-band EQ chains so slider edits and Bypass never alter graph topology.
+        string finalL = AppendChannelEqChain(sb, links, "eq_L", "conv_L", effectivePreampDb, fixedBands);
+        string finalR = AppendChannelEqChain(sb, links, "eq_R", "conv_R", effectivePreampDb, fixedBands);
 
         sb.Append("                ]\n");
 
-        if (links.Count > 0)
+        sb.Append("                links = [\n");
+        foreach (string link in links)
         {
-            sb.Append("                links = [\n");
-            foreach (string link in links)
-            {
-                sb.Append("                    ").Append(link).Append('\n');
-            }
-            sb.Append("                ]\n");
+            sb.Append("                    ").Append(link).Append('\n');
         }
+        sb.Append("                ]\n");
 
         sb.Append("                inputs  = [ \"conv_L:In\" \"conv_R:In\" ]\n");
         sb.Append("                outputs = [ \"").Append(finalL).Append(":Out\" \"").Append(finalR).Append(":Out\" ]\n");
@@ -864,7 +1163,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         string prefix,
         string upstreamNode,
         double effectivePreampDb,
-        IReadOnlyList<EqBand> activeBands)
+        IReadOnlyList<EqBand> fixedBands)
     {
         string preampNode = $"{prefix}_preamp";
         sb.Append(FormatBiquadNode(
@@ -876,9 +1175,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         links.Add($"{{ output = \"{upstreamNode}:Out\" input = \"{preampNode}:In\" }}");
 
         string previousNode = preampNode;
-        for (int i = 0; i < activeBands.Count; i++)
+        for (int i = 0; i < fixedBands.Count; i++)
         {
-            EqBand band = activeBands[i];
+            EqBand band = fixedBands[i];
             string bandNode = $"{prefix}_band_{i}";
             sb.Append(FormatBiquadNode(
                 name: bandNode,
@@ -891,27 +1190,6 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         }
 
         return previousNode;
-    }
-
-    private static void AppendMicPeakingStageIfNonZero(
-        List<string> nodeLines,
-        List<(string InputPort, string OutputPort)> stages,
-        string nodeName,
-        double frequencyHz,
-        double gainDb)
-    {
-        if (Math.Abs(gainDb) < ZeroEpsilon)
-        {
-            return;
-        }
-
-        nodeLines.Add(FormatBiquadNode(
-            name: nodeName,
-            label: "bq_peaking",
-            freqHz: frequencyHz,
-            qFactor: 1.0,
-            gainDb: gainDb));
-        stages.Add(($"{nodeName}:In", $"{nodeName}:Out"));
     }
 
     private static string FormatBiquadNode(
@@ -931,7 +1209,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         sb.Append("                            \"Q\"    = ").Append(FormatInvariant(qFactor)).Append('\n');
         if (gainDb.HasValue)
         {
-            sb.Append("                            \"Gain\" = ").Append(FormatInvariant(gainDb.Value)).Append('\n');
+            sb.Append("                            \"Gain\" = ").Append(FormatSpaFloat(gainDb.Value)).Append('\n');
         }
         sb.Append("                        }\n");
         sb.Append("                    }");
@@ -943,6 +1221,25 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         double normalized = Math.Abs(value) < ZeroEpsilon ? 0.0 : value;
         return normalized.ToString("0.###", CultureInfo.InvariantCulture);
     }
+
+    internal static string FormatSpaFloat(double value)
+    {
+        double normalized = Math.Abs(value) < ZeroEpsilon ? 0.0 : value;
+        return normalized.ToString("0.0##", CultureInfo.InvariantCulture);
+    }
+
+    private sealed record PlaybackTopologyKey(
+        string? TargetHardwareNodeName,
+        string EndpointNameToken,
+        bool HeSuViActive,
+        string? ResolvedWavPath,
+        int? WavChannels);
+
+    private sealed record MicTopologyKey(
+        string? TargetCaptureNodeName,
+        string EndpointNameToken,
+        bool RnNoiseActive,
+        string? ResolvedRnNoisePath);
 
     private static string EscapeSpaString(string value) =>
         value

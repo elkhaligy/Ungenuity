@@ -122,9 +122,47 @@ public static class Cloud3WiredPacketBuilder
     }
 
     /// <summary>
-    /// Validates a 62-byte Feature Report 0x20 response and returns the value byte at index 2.
+    /// Returns true when a 62-byte Feature Report 0x20 response contains the Linux <c>HIDIOCGFEATURE</c>
+    /// doubled leading Report ID (<c>20 20 &lt;b1&gt; &lt;val&gt; ...</c>).
+    /// </summary>
+    public static bool HasDoubledReportId(ReadOnlySpan<byte> response) =>
+        response.Length == ReportLength && response[0] == ReportId && response[1] == ReportId;
+
+    /// <summary>
+    /// Validates a 62-byte Feature Report 0x20 response and normalizes the Linux doubled-0x20
+    /// <c>HIDIOCGFEATURE</c> layout (<c>20 20 &lt;b1&gt; &lt;val&gt; ...</c>) to Windows' canonical
+    /// layout (<c>20 &lt;b1&gt; &lt;val&gt; ...</c>).
+    /// </summary>
+    public static byte[] NormalizeFeatureResponse(ReadOnlySpan<byte> response)
+    {
+        ValidateFeatureResponseHeader(response);
+
+        var normalized = new byte[ReportLength];
+        if (response[1] == ReportId)
+        {
+            response[1..].CopyTo(normalized);
+        }
+        else
+        {
+            response.CopyTo(normalized);
+        }
+
+        return normalized;
+    }
+
+    /// <summary>
+    /// Validates a 62-byte Feature Report 0x20 response and returns the value byte,
+    /// accounting for the Linux <c>HIDIOCGFEATURE</c> doubled leading Report ID (<c>20 20 ...</c>).
     /// </summary>
     public static byte ParseResponseByte(ReadOnlySpan<byte> response)
+    {
+        ValidateFeatureResponseHeader(response);
+
+        int valueIndex = response[1] == ReportId ? ResponseValueIndex + 1 : ResponseValueIndex;
+        return response[valueIndex];
+    }
+
+    private static void ValidateFeatureResponseHeader(ReadOnlySpan<byte> response)
     {
         if (response.Length != ReportLength)
         {
@@ -138,8 +176,6 @@ public static class Cloud3WiredPacketBuilder
             throw new InvalidDataException(
                 $"Unexpected HID Report ID 0x{response[0]:X2}; expected 0x{ReportId:X2}.");
         }
-
-        return response[ResponseValueIndex];
     }
 
     /// <summary>

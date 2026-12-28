@@ -263,6 +263,100 @@ public sealed class Cloud3WiredDriverTests
             e.Report[2] == 0x01);
     }
 
+    [Fact]
+    public async Task WindowsStandard0x05And0x06Responses_Parse0xEDAsInRangeAndSkipRecoveryWrites()
+    {
+        var stream = new FakeHidFeatureStream
+        {
+            SimulateLinuxDoubledReportId = false,
+            ResponseStatusByte = 0x01,
+            SidetoneEnabledResponse = 0x01,
+            SidetoneGainResponse = 0xED,
+        };
+        var transport = new FakeHidFeatureTransport { CurrentStream = stream, IsPresent = true };
+        await using var driver = new Cloud3WiredDriver(transport, TimeSpan.Zero);
+        await driver.ConnectAsync();
+
+        Assert.True(await driver.GetSidetoneEnabledAsync());
+        Assert.Equal(0xED, await driver.GetSidetoneLevelRawAsync());
+
+        stream.SidetoneEnabledResponse = 0x00;
+        Assert.False(await driver.GetSidetoneEnabledAsync());
+
+        stream.SentFrames.Clear();
+        await driver.SetSidetoneEnabledAsync(true);
+
+        Assert.Collection(
+            stream.SentFrames,
+            frame => AssertFramePrefix(frame, 0x20, 0x05, 0x00),
+            frame => AssertFramePrefix(frame, 0x20, 0x86, 0x01));
+    }
+
+    [Fact]
+    public async Task LinuxDoubled0x20Response_Parses0xEDAsInRangeAndDoesNotEmit85F0Or8701()
+    {
+        var stream = new FakeHidFeatureStream
+        {
+            SimulateLinuxDoubledReportId = true,
+            ResponseStatusByte = 0x01,
+            SidetoneEnabledResponse = 0x01,
+            SidetoneGainResponse = 0xED,
+        };
+        var transport = new FakeHidFeatureTransport { CurrentStream = stream, IsPresent = true };
+        await using var driver = new Cloud3WiredDriver(transport, TimeSpan.Zero);
+        await driver.ConnectAsync();
+
+        Assert.True(await driver.GetSidetoneEnabledAsync());
+        Assert.Equal(0xED, await driver.GetSidetoneLevelRawAsync());
+
+        stream.SidetoneEnabledResponse = 0x00;
+        Assert.False(await driver.GetSidetoneEnabledAsync());
+
+        stream.SentFrames.Clear();
+        await driver.SetSidetoneEnabledAsync(true);
+
+        Assert.Collection(
+            stream.SentFrames,
+            frame => AssertFramePrefix(frame, 0x20, 0x05, 0x00),
+            frame => AssertFramePrefix(frame, 0x20, 0x86, 0x01));
+    }
+
+    [Fact]
+    public async Task SaveDefaultGain_OutOfRangeRecoveryRunsAtMostOncePerDriverInstanceAcrossReconnect()
+    {
+        var firstStream = new FakeHidFeatureStream
+        {
+            SidetoneGainResponse = 0x00,
+            ThrowIoOnSaveDefaultGain = true,
+        };
+        var transport = new FakeHidFeatureTransport { CurrentStream = firstStream, IsPresent = true };
+        await using var driver = new Cloud3WiredDriver(transport, TimeSpan.Zero);
+        await driver.ConnectAsync();
+
+        await Assert.ThrowsAsync<IOException>(() => driver.SetSidetoneEnabledAsync(true));
+        Assert.False(driver.IsConnected);
+        Assert.Collection(
+            firstStream.SentFrames,
+            frame => AssertFramePrefix(frame, 0x20, 0x05, 0x00),
+            frame => AssertFramePrefix(frame, 0x20, 0x85, 0xF0),
+            frame => AssertFramePrefix(frame, 0x20, 0x87, 0x01));
+
+        // Reconnect with a new stream that still reports out-of-range gain 0x00.
+        // The driver must still apply safe volatile gain (20 85 F0) and enable sidetone (20 86 01),
+        // but MUST NOT send 20 87 01 a second time.
+        var secondStream = new FakeHidFeatureStream { SidetoneGainResponse = 0x00 };
+        transport.CurrentStream = secondStream;
+        await driver.ConnectAsync();
+
+        await driver.SetSidetoneEnabledAsync(true);
+
+        Assert.Collection(
+            secondStream.SentFrames,
+            frame => AssertFramePrefix(frame, 0x20, 0x05, 0x00),
+            frame => AssertFramePrefix(frame, 0x20, 0x85, 0xF0),
+            frame => AssertFramePrefix(frame, 0x20, 0x86, 0x01));
+    }
+
     private static void AssertFramePrefix(byte[] frame, byte b0, byte b1, byte b2)
     {
         Assert.Equal(Cloud3WiredPacketBuilder.ReportLength, frame.Length);
@@ -320,6 +414,9 @@ public sealed class Cloud3WiredDriverTests
         public string DevicePath => @"\\?\hid#vid_03f0&pid_089d&mi_03&col02#fake";
         public bool IsDisposed { get; private set; }
         public bool ThrowIoOnSetFeature { get; set; }
+        public bool ThrowIoOnSaveDefaultGain { get; set; }
+        public bool SimulateLinuxDoubledReportId { get; set; }
+        public byte? ResponseStatusByte { get; set; }
         public byte SidetoneEnabledResponse { get; set; } = 0x00;
         public byte SidetoneGainResponse { get; set; } = 0xDF;
 
@@ -338,6 +435,11 @@ public sealed class Cloud3WiredDriverTests
             SentFrames.Add((byte[])buffer.Clone());
             _lastQueryCommand = buffer[1];
             OperationTrace.Add($"Set:{buffer[1]:X2}");
+
+            if (ThrowIoOnSaveDefaultGain && buffer[1] == Cloud3WiredPacketBuilder.CommandSaveDefaultGain)
+            {
+                throw new IOException("Simulated USB reset on 0x87 save default gain.");
+            }
         }
 
         public void GetFeature(byte[] buffer)
@@ -346,14 +448,27 @@ public sealed class Cloud3WiredDriverTests
             GetFeaturePrepopulatedReportIds.Add(buffer[0]);
             OperationTrace.Add($"Get:{buffer[0]:X2}");
 
-            buffer[0] = Cloud3WiredPacketBuilder.ReportId;
-            buffer[1] = _lastQueryCommand;
-            buffer[2] = _lastQueryCommand switch
+            byte statusByte = ResponseStatusByte ?? _lastQueryCommand;
+            byte valueByte = _lastQueryCommand switch
             {
                 Cloud3WiredPacketBuilder.CommandGetSidetoneToggle => SidetoneEnabledResponse,
                 Cloud3WiredPacketBuilder.CommandGetSidetoneLevel => SidetoneGainResponse,
                 _ => 0x00,
             };
+
+            if (SimulateLinuxDoubledReportId)
+            {
+                buffer[0] = Cloud3WiredPacketBuilder.ReportId;
+                buffer[1] = Cloud3WiredPacketBuilder.ReportId;
+                buffer[2] = statusByte;
+                buffer[3] = valueByte;
+            }
+            else
+            {
+                buffer[0] = Cloud3WiredPacketBuilder.ReportId;
+                buffer[1] = statusByte;
+                buffer[2] = valueByte;
+            }
         }
 
         public void Dispose() => IsDisposed = true;

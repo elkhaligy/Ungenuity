@@ -88,6 +88,11 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         Assert.Contains("\"Freq\" = 4000", config);
         Assert.Contains("\"Freq\" = 16000", config);
         Assert.Contains("\"Q\"    = 1.41", config);
+        for (int i = 0; i < EqProfile.ExpectedBandCount; i++)
+        {
+            Assert.Contains($"name    = eq_band_{i}", config);
+        }
+        Assert.Contains("\"Gain\" = 0.0", config);
         Assert.Contains("media.class    = Audio/Sink", config);
         Assert.Contains("node.name      = \"ungenuity.playback.eq\"", config);
         Assert.Contains("target.object  = \"hw.cloud3.sink\"", config);
@@ -99,21 +104,274 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
             c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
             c.Arguments.SequenceEqual(["set-default", "91"]));
 
-        // Applying identical EQ while process is still running must NOT restart the process.
+        // Applying identical EQ while process is still running must NOT restart the process or call pw-cli.
         await writer.ApplyPlaybackAsync(eqProfile);
         Assert.Single(runner.StartedProcesses);
+        Assert.DoesNotContain(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
 
         // If the process exited externally, applying again MUST restart it.
         runner.StartedProcesses[0].HasExited = true;
         await writer.ApplyPlaybackAsync(eqProfile);
         Assert.Equal(2, runner.StartedProcesses.Count);
 
-        // Bypass (flat EQ + SpatialMode.Off) stops child process and restores hardware default sink.
+        // Bypass (flat EQ + SpatialMode.Off) while running pushes 0.0 live via pw-cli WITHOUT restarting pipewire -c,
+        // and still persists the updated flat config on disk.
         await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.Off);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.False(runner.StartedProcesses[1].HasExited);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("pw-cli", StringComparison.Ordinal) &&
+            c.Arguments.Count == 4 &&
+            c.Arguments[0] == "s" &&
+            c.Arguments[1] == "91" &&
+            c.Arguments[2] == "Props" &&
+            c.Arguments[3].Contains("\"eq_preamp:Gain\" 0.0", StringComparison.Ordinal) &&
+            c.Arguments[3].Contains("\"eq_band_0:Gain\" 0.0", StringComparison.Ordinal) &&
+            c.Arguments[3].Contains("\"eq_band_9:Gain\" 0.0", StringComparison.Ordinal));
+
+        string bypassedConfig = await File.ReadAllTextAsync(writer.PlaybackConfigPath);
+        Assert.DoesNotContain("\"Gain\" = -5.5", bypassedConfig);
+        Assert.Contains("\"Gain\" = 0.0", bypassedConfig);
+
+        // Dispose stops the child process and restores hardware default sink.
+        writer.Dispose();
         Assert.True(runner.StartedProcesses[1].HasExited);
         Assert.Contains(runner.ExecutedCommands, c =>
             c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
             c.Arguments.SequenceEqual(["set-default", "51"]));
+    }
+
+    [Fact]
+    public async Task PlaybackPipeline_ZeroIdleStartup_DoesNotSpawnProcessWhenFlatOrBypassed()
+    {
+        var runner = new FakeLinuxProcessRunner();
+        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.Off);
+
+        var bypassedProfile = new UserProfile(
+            Id: "bypassed-test",
+            Name: "Bypassed",
+            EqProfile: new EqProfile("Boost", 0.0, [new EqBand(1000, 5.0)]),
+            MicDspSettings: MicDspSettings.Default,
+            SpatialMode: SpatialMode.Off,
+            EqBypassed: true);
+        await writer.ApplyProfileAsync(bypassedProfile);
+
+        Assert.Empty(runner.StartedProcesses);
+        Assert.Empty(runner.ExecutedCommands);
+        Assert.False(File.Exists(writer.PlaybackConfigPath));
+    }
+
+    [Fact]
+    public async Task PlaybackPipeline_LivePwCliUpdates_CachesNodeIdHandlesBypassAndHeSuViWithoutRestart()
+    {
+        string pwDumpJson = CreatePwDumpJson(hardwareSinkId: 51, virtualSinkId: 91);
+        int pwDumpCount = 0;
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    pwDumpCount++;
+                    return new LinuxProcessResult(0, pwDumpJson, string.Empty);
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        EqProfile eq1 = CreateEqWithBands((32, 3.0), (1000, 0.0));
+        await writer.ApplyPlaybackAsync(eq1);
+        Assert.Single(runner.StartedProcesses);
+        Assert.Equal(1, pwDumpCount);
+
+        // Slider crosses 0 dB -> live pw-cli update using cached node ID 91 (no extra pw-dump, no restart).
+        EqProfile eq2 = CreateEqWithBands((32, -2.5), (1000, 4.0));
+        await writer.ApplyPlaybackAsync(eq2);
+        Assert.Single(runner.StartedProcesses);
+        Assert.Equal(1, pwDumpCount);
+
+        RecordedCommand editCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Equal("s", editCmd.Arguments[0]);
+        Assert.Equal("91", editCmd.Arguments[1]);
+        Assert.Equal("Props", editCmd.Arguments[2]);
+        Assert.Contains("\"eq_preamp:Gain\" -4.0", editCmd.Arguments[3]);
+        Assert.Contains("\"eq_band_0:Gain\" -2.5", editCmd.Arguments[3]);
+        Assert.Contains("\"eq_band_5:Gain\" 4.0", editCmd.Arguments[3]);
+
+        string persistedEq2 = await File.ReadAllTextAsync(writer.PlaybackConfigPath);
+        Assert.Contains("\"Gain\" = -4.0", persistedEq2);
+        Assert.Contains("\"Gain\" = -2.5", persistedEq2);
+
+        // Bypass toggle ON pushes 0.0 to eq_preamp and all 10 bands; toggle OFF restores live gains without restart.
+        await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.Off);
+        await writer.ApplyPlaybackAsync(eq2, SpatialMode.Off);
+        Assert.Single(runner.StartedProcesses);
+        Assert.Equal(1, pwDumpCount);
+
+        List<RecordedCommand> pwCliCommands = runner.ExecutedCommands
+            .Where(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal))
+            .ToList();
+        Assert.Equal(3, pwCliCommands.Count);
+        for (int i = 0; i < EqProfile.ExpectedBandCount; i++)
+        {
+            Assert.Contains($"\"eq_band_{i}:Gain\" 0.0", pwCliCommands[1].Arguments[3]);
+        }
+        Assert.Contains("\"eq_band_5:Gain\" 4.0", pwCliCommands[2].Arguments[3]);
+
+        // With HeSuVi active, slider edits push both eq_L_* and eq_R_* chains live without restarting pipewire -c.
+        string wav2Path = Path.Combine(_tempDir, "hesuvi-stereo.wav");
+        WriteMinimalWav(wav2Path, channels: 2);
+        pwDumpJson = CreatePwDumpJson(hardwareSinkId: 51, virtualSinkId: 105);
+
+        await writer.ApplyPlaybackAsync(eq2, SpatialMode.HeSuVi, wav2Path);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.Equal(2, pwDumpCount);
+
+        await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.HeSuVi, wav2Path);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.Equal(2, pwDumpCount);
+
+        RecordedCommand hesuviUpdate = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Equal("105", hesuviUpdate.Arguments[1]);
+        Assert.Contains("\"eq_L_preamp:Gain\" 0.0", hesuviUpdate.Arguments[3]);
+        Assert.Contains("\"eq_L_band_9:Gain\" 0.0", hesuviUpdate.Arguments[3]);
+        Assert.Contains("\"eq_R_preamp:Gain\" 0.0", hesuviUpdate.Arguments[3]);
+        Assert.Contains("\"eq_R_band_9:Gain\" 0.0", hesuviUpdate.Arguments[3]);
+    }
+
+    [Fact]
+    public async Task PlaybackPipeline_TopologyChanges_RestartPipeWireAndInvalidateCachedNodeId()
+    {
+        string wavA = Path.Combine(_tempDir, "hrir-a.wav");
+        string wavB = Path.Combine(_tempDir, "hrir-b.wav");
+        WriteMinimalWav(wavA, channels: 2);
+        WriteMinimalWav(wavB, channels: 2);
+
+        int currentVirtualNodeId = 91;
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)
+                ? new LinuxProcessResult(0, CreatePwDumpJson(hardwareSinkId: 51, virtualSinkId: currentVirtualNodeId), string.Empty)
+                : new LinuxProcessResult(0, string.Empty, string.Empty),
+        };
+
+        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        EqProfile eq = CreateEqWithBands((1000, 2.0));
+
+        // Initial start (EQ only) -> virtual node 91
+        await writer.ApplyPlaybackAsync(eq, SpatialMode.Off);
+        Assert.Single(runner.StartedProcesses);
+
+        // Topology change 1: enable HeSuVi -> restarts pipewire -c and updates cached node ID to 105
+        currentVirtualNodeId = 105;
+        await writer.ApplyPlaybackAsync(eq, SpatialMode.HeSuVi, wavA);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[0].HasExited);
+
+        // Topology change 2: switch HRIR path -> restarts pipewire -c and updates cached node ID to 112
+        currentVirtualNodeId = 112;
+        await writer.ApplyPlaybackAsync(eq, SpatialMode.HeSuVi, wavB);
+        Assert.Equal(3, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[1].HasExited);
+
+        // Live edit uses invalidated/refreshed node ID 112
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 5.0)), SpatialMode.HeSuVi, wavB);
+        Assert.Equal(3, runner.StartedProcesses.Count);
+        RecordedCommand liveCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Equal("112", liveCmd.Arguments[1]);
+
+        // Topology change 3: change target hardware sink -> restarts pipewire -c
+        currentVirtualNodeId = 120;
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.other.sink", "Other Headset", IsDefault: true),
+            captureEndpoint: null);
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 5.0)), SpatialMode.HeSuVi, wavB);
+        Assert.Equal(4, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[2].HasExited);
+
+        // Topology change 4: turn HeSuVi OFF while EQ is flat -> stops pipewire -c and restores hardware default sink
+        await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.Off);
+        Assert.Equal(4, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[3].HasExited);
+    }
+
+    [Fact]
+    public async Task PlaybackPipeline_PwCliFailureOrMissingNodeId_FallsBackCleanlyToRestart()
+    {
+        bool failPwCli = false;
+        bool omitVirtualSink = false;
+        string? missingExecutable = null;
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            ExecutableResolver = exe => string.Equals(exe, missingExecutable, StringComparison.Ordinal)
+                ? null
+                : $"/usr/bin/{exe}",
+            CommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    string json = omitVirtualSink
+                        ? "[{\"id\":51,\"type\":\"PipeWire:Interface:Node\",\"info\":{\"props\":{\"media.class\":\"Audio/Sink\",\"node.name\":\"hw.cloud3.sink\"}}}]"
+                        : CreatePwDumpJson(hardwareSinkId: 51, virtualSinkId: 91);
+                    return new LinuxProcessResult(0, json, string.Empty);
+                }
+
+                if (exe.EndsWith("pw-cli", StringComparison.Ordinal) && failPwCli)
+                {
+                    return new LinuxProcessResult(1, string.Empty, "connection refused");
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 2.0)));
+        Assert.Single(runner.StartedProcesses);
+
+        // Case 1: pw-cli returns non-zero -> falls back to restarting pipewire -c.
+        failPwCli = true;
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 3.0)));
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[0].HasExited);
+
+        // Case 2: pw-cli binary missing -> falls back to restarting pipewire -c.
+        failPwCli = false;
+        missingExecutable = PipeWireDspConfigWriter.PwCliExecutable;
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 4.0)));
+        Assert.Equal(3, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[1].HasExited);
+
+        // Case 3: node ID unresolved via pw-dump (fresh process started before virtual sink appeared) -> falls back to restarting pipewire -c.
+        missingExecutable = null;
+        omitVirtualSink = true;
+        runner.StartedProcesses[2].HasExited = true;
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 5.0)));
+        Assert.Equal(4, runner.StartedProcesses.Count);
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 6.0)));
+        Assert.Equal(5, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[3].HasExited);
     }
 
     [Fact]
@@ -143,8 +401,13 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         Assert.Contains("mixR", hesuviConfig);
         Assert.Contains("copyLFE:Out", hesuviConfig);
         Assert.Contains("eq_L_preamp", hesuviConfig);
+        Assert.Contains("eq_L_band_0", hesuviConfig);
+        Assert.Contains("eq_L_band_9", hesuviConfig);
+        Assert.Contains("eq_R_preamp", hesuviConfig);
         Assert.Contains("eq_R_band_0", hesuviConfig);
+        Assert.Contains("eq_R_band_9", hesuviConfig);
 
+        // Fixed-topology stereo convolver keeps eq_L/eq_R chains at 0.0 even when EQ is flat.
         string? stereoIrConfig = writer.BuildPlaybackConfigContent(EqProfile.CreateFlat(), SpatialMode.HeSuVi, wav2Path);
         Assert.NotNull(stereoIrConfig);
         Assert.Contains("audio.channels = 2", stereoIrConfig);
@@ -152,11 +415,135 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         Assert.Contains("conv_R", stereoIrConfig);
         Assert.Contains("channel  = 0", stereoIrConfig);
         Assert.Contains("channel  = 1", stereoIrConfig);
-        Assert.DoesNotContain("eq_L_preamp", stereoIrConfig);
+        Assert.Contains("eq_L_preamp", stereoIrConfig);
+        Assert.Contains("eq_L_band_0", stereoIrConfig);
+        Assert.Contains("eq_L_band_9", stereoIrConfig);
+        Assert.Contains("eq_R_preamp", stereoIrConfig);
+        Assert.Contains("eq_R_band_0", stereoIrConfig);
+        Assert.Contains("eq_R_band_9", stereoIrConfig);
+        Assert.Contains("\"Gain\" = 0.0", stereoIrConfig);
 
         // Unsupported channel count or missing file with flat EQ returns null (stops DSP).
         Assert.Null(writer.BuildPlaybackConfigContent(EqProfile.CreateFlat(), SpatialMode.HeSuVi, wav6Path));
         Assert.Null(writer.BuildPlaybackConfigContent(EqProfile.CreateFlat(), SpatialMode.HeSuVi, Path.Combine(_tempDir, "missing.wav")));
+    }
+
+    [Fact]
+    public async Task MicPipeline_LivePwCliUpdates_TopologyChanges_AndFallback()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string fakeSo = Path.Combine(_tempDir, "librnnoise_ladspa.so");
+        await File.WriteAllTextAsync(fakeSo, string.Empty);
+
+        int micNodeId = 201;
+        int pwDumpCount = 0;
+        bool failPwCli = false;
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    pwDumpCount++;
+                    string json = $$"""
+                        [
+                          {
+                            "id": {{micNodeId}},
+                            "type": "PipeWire:Interface:Node",
+                            "info": { "props": { "media.class": "Audio/Source", "node.name": "ungenuity.mic.dsp" } }
+                          }
+                        ]
+                        """;
+                    return new LinuxProcessResult(0, json, string.Empty);
+                }
+
+                if (exe.EndsWith("pw-cli", StringComparison.Ordinal) && failPwCli)
+                {
+                    return new LinuxProcessResult(1, string.Empty, "pw-cli failed");
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            configuredRnNoisePath: fakeSo);
+        writer.SetResolvedEndpoints(
+            playbackEndpoint: null,
+            captureEndpoint: new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
+
+        var initial = new MicDspSettings(
+            RnNoiseEnabled: true,
+            HighPassEnabled: true,
+            HighPassHz: 95.0,
+            LowGainDb: -1.5,
+            MidGainDb: 2.0,
+            HighGainDb: 1.0,
+            GainDb: 3.0);
+
+        await writer.ApplyMicDspAsync(initial);
+        Assert.Single(runner.StartedProcesses);
+
+        // Gain/HPF edit -> live pw-cli update without restarting pipewire -c (caches mic node ID 201).
+        var edited = initial with { HighPassHz = 120.0, LowGainDb = 0.0, MidGainDb = 3.5, HighGainDb = -2.0, GainDb = 1.5 };
+        await writer.ApplyMicDspAsync(edited);
+        Assert.Single(runner.StartedProcesses);
+        Assert.Equal(1, pwDumpCount);
+
+        RecordedCommand editCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Equal("201", editCmd.Arguments[1]);
+        Assert.Contains("\"rnnoise:VAD Threshold (%)\" 50.0", editCmd.Arguments[3]);
+        Assert.Contains("\"mic_hpf:Freq\" 120.0", editCmd.Arguments[3]);
+        Assert.Contains("\"mic_eq_low:Gain\" 0.0", editCmd.Arguments[3]);
+        Assert.Contains("\"mic_eq_mid:Gain\" 3.5", editCmd.Arguments[3]);
+        Assert.Contains("\"mic_eq_high:Gain\" -2.0", editCmd.Arguments[3]);
+        Assert.Contains("\"mic_preamp:Gain\" 1.5", editCmd.Arguments[3]);
+
+        // Toggling HPF OFF while RNNoise/gains remain active keeps the mic graph alive and pushes Freq = 0.0.
+        var hpfOff = edited with { HighPassEnabled = false };
+        await writer.ApplyMicDspAsync(hpfOff);
+        Assert.Single(runner.StartedProcesses);
+        Assert.Equal(1, pwDumpCount);
+        RecordedCommand hpfOffCmd = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Contains("\"mic_hpf:Freq\" 0.0", hpfOffCmd.Arguments[3]);
+
+        // Topology change: toggle RNNoise OFF -> restarts pipewire -c and invalidates cached node ID.
+        micNodeId = 222;
+        var noRnNoise = hpfOff with { RnNoiseEnabled = false };
+        await writer.ApplyMicDspAsync(noRnNoise);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[0].HasExited);
+
+        // Next live edit uses new mic node ID 222 and omits rnnoise param.
+        await writer.ApplyMicDspAsync(noRnNoise with { GainDb = 4.0 });
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.Equal(2, pwDumpCount);
+        RecordedCommand postRestartCmd = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Equal("222", postRestartCmd.Arguments[1]);
+        Assert.DoesNotContain("rnnoise:", postRestartCmd.Arguments[3]);
+        Assert.Contains("\"mic_preamp:Gain\" 4.0", postRestartCmd.Arguments[3]);
+
+        // Topology change: capture target change -> restarts pipewire -c.
+        micNodeId = 233;
+        writer.SetResolvedEndpoints(
+            playbackEndpoint: null,
+            captureEndpoint: new AudioEndpointInfo("hw.other.mic", "Other Mic", IsDefault: true));
+        await writer.ApplyMicDspAsync(noRnNoise with { GainDb = 4.0 });
+        Assert.Equal(3, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[1].HasExited);
+
+        // pw-cli failure falls back cleanly to restarting pipewire -c.
+        failPwCli = true;
+        await writer.ApplyMicDspAsync(noRnNoise with { GainDb = 2.0 });
+        Assert.Equal(4, runner.StartedProcesses.Count);
+        Assert.True(runner.StartedProcesses[2].HasExited);
+
+        // Disabling all mic DSP stops child process.
+        await writer.ApplyMicDspAsync(MicDspSettings.Default);
+        Assert.True(runner.StartedProcesses[3].HasExited);
     }
 
     [Fact]
@@ -231,6 +618,34 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         writer.Dispose();
         Assert.True(runner.StartedProcesses[1].HasExited);
         Assert.True(runner.StartedProcesses[2].HasExited);
+    }
+
+    private static string CreatePwDumpJson(int hardwareSinkId, int virtualSinkId) => $$"""
+        [
+          {
+            "id": {{hardwareSinkId}},
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": { "media.class": "Audio/Sink", "node.name": "hw.cloud3.sink" } }
+          },
+          {
+            "id": {{virtualSinkId}},
+            "type": "PipeWire:Interface:Node",
+            "info": { "props": { "media.class": "Audio/Sink", "node.name": "ungenuity.playback.eq" } }
+          }
+        ]
+        """;
+
+    private static EqProfile CreateEqWithBands(params (double FreqHz, double GainDb)[] overrides)
+    {
+        var bands = EqProfile.DefaultBandFrequenciesHz
+            .Select(freq =>
+            {
+                (double FreqHz, double GainDb) match = overrides.FirstOrDefault(o => Math.Abs(o.FreqHz - freq) < 0.5);
+                return new EqBand(freq, match.FreqHz > 0 ? match.GainDb : 0.0);
+            })
+            .ToArray();
+
+        return new EqProfile("Test EQ", 0.0, bands);
     }
 
     private static void WriteMinimalWav(string path, ushort channels)

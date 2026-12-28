@@ -151,6 +151,70 @@ public sealed class Cloud3WiredPacketBuilderTests
         Assert.Throws<InvalidDataException>(() => Cloud3WiredPacketBuilder.ParseResponseByte(wrongReportId));
     }
 
+    [Fact]
+    public void ParseResponseMethods_StandardWindowsGainResponse_ReturnsExactInRangeByte()
+    {
+        var windowsBuffer = Cloud3WiredPacketBuilder.CreateFeatureResponseBuffer();
+        windowsBuffer[1] = 0x01;
+        windowsBuffer[2] = 0xED;
+
+        Assert.False(Cloud3WiredPacketBuilder.HasDoubledReportId(windowsBuffer));
+
+        byte[] normalized = Cloud3WiredPacketBuilder.NormalizeFeatureResponse(windowsBuffer);
+        Assert.Equal(windowsBuffer, normalized);
+
+        byte rawGain = Cloud3WiredPacketBuilder.ParseSidetoneLevelRawResponse(windowsBuffer);
+        Assert.Equal(0xED, rawGain);
+        Assert.True(Cloud3WiredPacketBuilder.IsRawGainInRange(rawGain));
+        Assert.Equal(76, Cloud3WiredPacketBuilder.ParseSidetoneLevelPercentResponse(windowsBuffer));
+    }
+
+    [Fact]
+    public void ParseResponseMethods_LinuxDoubledReportIdGainResponse_NormalizesAndParses0xED()
+    {
+        var linuxBuffer = new byte[Cloud3WiredPacketBuilder.ReportLength];
+        linuxBuffer[0] = 0x20;
+        linuxBuffer[1] = 0x20;
+        linuxBuffer[2] = 0x01;
+        linuxBuffer[3] = 0xED;
+
+        Assert.True(Cloud3WiredPacketBuilder.HasDoubledReportId(linuxBuffer));
+
+        byte[] normalized = Cloud3WiredPacketBuilder.NormalizeFeatureResponse(linuxBuffer);
+        Assert.Equal(Cloud3WiredPacketBuilder.ReportLength, normalized.Length);
+        Assert.Equal(0x20, normalized[0]);
+        Assert.Equal(0x01, normalized[1]);
+        Assert.Equal(0xED, normalized[2]);
+        Assert.Equal(0x00, normalized[3]);
+        Assert.Equal(0x00, normalized[^1]);
+
+        byte rawGain = Cloud3WiredPacketBuilder.ParseSidetoneLevelRawResponse(linuxBuffer);
+        Assert.Equal(0xED, rawGain);
+        Assert.True(Cloud3WiredPacketBuilder.IsRawGainInRange(rawGain));
+        Assert.Equal(76, Cloud3WiredPacketBuilder.ParseSidetoneLevelPercentResponse(linuxBuffer));
+        Assert.True(Cloud3WiredPacketBuilder.ParseSidetoneToggleResponse(linuxBuffer));
+    }
+
+    [Theory]
+    [InlineData(0x01, 0x01, true)]
+    [InlineData(0x06, 0x01, true)]
+    [InlineData(0x01, 0x00, false)]
+    [InlineData(0x06, 0x00, false)]
+    public void ParseSidetoneToggleResponse_LinuxDoubledReportId_ReadsByte3NotStatusByte2(
+        byte statusByte,
+        byte toggleValue,
+        bool expectedEnabled)
+    {
+        var linuxBuffer = new byte[Cloud3WiredPacketBuilder.ReportLength];
+        linuxBuffer[0] = 0x20;
+        linuxBuffer[1] = 0x20;
+        linuxBuffer[2] = statusByte;
+        linuxBuffer[3] = toggleValue;
+
+        Assert.True(Cloud3WiredPacketBuilder.HasDoubledReportId(linuxBuffer));
+        Assert.Equal(expectedEnabled, Cloud3WiredPacketBuilder.ParseSidetoneToggleResponse(linuxBuffer));
+    }
+
     private static void AssertFramePrefixAndZeroPadding(
         byte[] frame,
         byte expectedByte0,

@@ -18,6 +18,7 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
     private readonly IHidFeatureTransport _transport;
     private readonly TimeSpan _queryResponseDelay;
     private IHidFeatureStream? _stream;
+    private bool _defaultGainSaveAttempted;
 
     public Cloud3WiredDriver(IHidTraceLogger? traceLogger = null)
         : this(
@@ -74,7 +75,18 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
                 if (!Cloud3WiredPacketBuilder.IsRawGainInRange(rawGain))
                 {
                     ExecuteFeatureWriteLocked(Cloud3WiredPacketBuilder.BuildInitializeDefaultGain());
-                    ExecuteFeatureWriteLocked(Cloud3WiredPacketBuilder.BuildSaveDefaultGain());
+
+                    if (!_defaultGainSaveAttempted)
+                    {
+                        _defaultGainSaveAttempted = true;
+                        ExecuteFeatureWriteLocked(Cloud3WiredPacketBuilder.BuildSaveDefaultGain());
+                    }
+                    else
+                    {
+                        LogTraceInfo(
+                            $"Raw sidetone gain 0x{rawGain:X2} remains outside [0x{Cloud3WiredPacketBuilder.MinGainRaw:X2}, 0x{Cloud3WiredPacketBuilder.MaxGainRaw:X2}]; " +
+                            "skipping 0x87 save commit to prevent a USB re-enumeration loop.");
+                    }
                 }
             }
 
