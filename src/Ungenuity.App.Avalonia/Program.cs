@@ -1,5 +1,6 @@
 using Avalonia;
 using Ungenuity.App.Avalonia.Services;
+using Ungenuity.Core.Models;
 
 namespace Ungenuity.App.Avalonia;
 
@@ -46,7 +47,7 @@ internal static class Program
             {
                 RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
                 UseDBusMenu = true,
-                WmClass = "ungenuity",
+                WmClass = AppIdentity.LinuxApplicationId,
             })
             .LogToTrace();
 }

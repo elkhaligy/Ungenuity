@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Globalization;
+using System.Text;
 using Ungenuity.Audio.Linux.Process;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
@@ -16,12 +17,14 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
 
     private const float VolumeChangeEpsilon = 0.001f;
     private const long PeakStaleTimeoutMs = 300;
+    private const int MaxMonitorFrameChars = 4 * 1024 * 1024;
     private static readonly TimeSpan DefaultMonitorDebounceDelay = TimeSpan.FromMilliseconds(150);
 
     private readonly ILinuxProcessRunner _processRunner;
     private readonly bool _enableMonitoring;
     private readonly TimeSpan _monitorDebounceDelay;
     private readonly ConcurrentDictionary<string, int> _nodeIdsByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<int, byte> _knownRelevantObjectIds = new();
     private readonly Lock _monitorGate = new();
     private readonly Lock _micMeterGate = new();
     private readonly Lock _stateGate = new();
@@ -379,10 +382,23 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
     private void UpdateNodeCache(PipeWireGraphSnapshot snapshot)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenObjectIds = new HashSet<int>();
+        foreach (PipeWireDeviceInfo device in snapshot.Devices)
+        {
+            _knownRelevantObjectIds[device.Id] = 0;
+            seenObjectIds.Add(device.Id);
+        }
+
         foreach (PipeWireNodeInfo node in snapshot.Nodes)
         {
             _nodeIdsByName[node.Name] = node.Id;
             seen.Add(node.Name);
+
+            if (!node.IsUngenuityVirtualNode && (node.IsAudioSink || node.IsAudioSource))
+            {
+                _knownRelevantObjectIds[node.Id] = 0;
+                seenObjectIds.Add(node.Id);
+            }
         }
 
         foreach (string key in _nodeIdsByName.Keys)
@@ -390,6 +406,14 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
             if (!seen.Contains(key))
             {
                 _nodeIdsByName.TryRemove(key, out _);
+            }
+        }
+
+        foreach (int objectId in _knownRelevantObjectIds.Keys)
+        {
+            if (!seenObjectIds.Contains(objectId))
+            {
+                _knownRelevantObjectIds.TryRemove(objectId, out _);
             }
         }
 
@@ -681,6 +705,9 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
 
     private async Task RunMonitorLoopAsync(StreamReader reader, CancellationToken cancellationToken)
     {
+        var frameFilter = new PipeWireMonitorFrameFilter(id => _knownRelevantObjectIds.ContainsKey(id));
+        var frameBuffer = new StringBuilder();
+        bool frameTooLarge = false;
         CancellationTokenSource? debounceCts = null;
         int bracketDepth = 0;
         bool inString = false;
@@ -697,15 +724,26 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
                     break;
                 }
 
-                if (string.IsNullOrWhiteSpace(line))
+                if (string.IsNullOrWhiteSpace(line) && bracketDepth == 0)
                 {
                     continue;
                 }
 
-                bool completedFrame = false;
                 for (int i = 0; i < line.Length; i++)
                 {
                     char c = line[i];
+                    if (bracketDepth > 0 && !frameTooLarge)
+                    {
+                        if (frameBuffer.Length < MaxMonitorFrameChars)
+                        {
+                            frameBuffer.Append(c);
+                        }
+                        else
+                        {
+                            frameTooLarge = true;
+                        }
+                    }
+
                     if (inString)
                     {
                         if (escapeNext)
@@ -730,16 +768,44 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
                             inString = true;
                             break;
                         case '[':
+                            if (bracketDepth == 0)
+                            {
+                                frameBuffer.Clear();
+                                frameBuffer.Append(c);
+                                frameTooLarge = false;
+                                sawArrayContent = false;
+                            }
+
                             bracketDepth++;
-                            sawArrayContent = false;
                             break;
                         case ']':
                             if (bracketDepth > 0)
                             {
                                 bracketDepth--;
-                                if (bracketDepth == 0 && sawArrayContent)
+                                if (bracketDepth == 0)
                                 {
-                                    completedFrame = true;
+                                    bool shouldRefresh = sawArrayContent &&
+                                        (frameTooLarge || frameFilter.ShouldRefresh(frameBuffer.ToString()));
+                                    frameBuffer.Clear();
+                                    frameTooLarge = false;
+                                    sawArrayContent = false;
+
+                                    if (shouldRefresh)
+                                    {
+                                        try
+                                        {
+                                            debounceCts?.Cancel();
+                                        }
+                                        catch (ObjectDisposedException)
+                                        {
+                                            // Previous debounce task already completed and disposed its CTS.
+                                        }
+
+                                        CancellationTokenSource nextDebounceCts =
+                                            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                                        debounceCts = nextDebounceCts;
+                                        _ = DebouncedMonitorRefreshAsync(nextDebounceCts);
+                                    }
                                 }
                             }
                             break;
@@ -752,13 +818,16 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
                     }
                 }
 
-                if (completedFrame)
+                if (bracketDepth > 0 && !frameTooLarge)
                 {
-                    debounceCts?.Cancel();
-                    debounceCts?.Dispose();
-                    debounceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    CancellationToken debounceToken = debounceCts.Token;
-                    _ = DebouncedMonitorRefreshAsync(debounceToken);
+                    if (frameBuffer.Length < MaxMonitorFrameChars)
+                    {
+                        frameBuffer.Append('\n');
+                    }
+                    else
+                    {
+                        frameTooLarge = true;
+                    }
                 }
             }
         }
@@ -772,13 +841,22 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
         }
         finally
         {
-            debounceCts?.Cancel();
-            debounceCts?.Dispose();
+            // Ownership of each debounceCts belongs to DebouncedMonitorRefreshAsync so canceling
+            // here cannot race with Dispose while the task is observing the token.
+            try
+            {
+                debounceCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already completed and disposed by DebouncedMonitorRefreshAsync.
+            }
         }
     }
 
-    private async Task DebouncedMonitorRefreshAsync(CancellationToken cancellationToken)
+    private async Task DebouncedMonitorRefreshAsync(CancellationTokenSource debounceCts)
     {
+        CancellationToken cancellationToken = debounceCts.Token;
         try
         {
             if (_monitorDebounceDelay > TimeSpan.Zero)
@@ -800,6 +878,10 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
         catch (Exception ex) when (ex is AudioBackendException or ObjectDisposedException or IOException)
         {
             // Ignore transient races while PipeWire objects come and go.
+        }
+        finally
+        {
+            debounceCts.Dispose();
         }
     }
 

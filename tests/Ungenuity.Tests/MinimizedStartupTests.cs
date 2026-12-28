@@ -50,6 +50,10 @@ public sealed class MinimizedStartupTests : IDisposable
     public void LinuxDesktopAutostart_WritesUpdatesAndDeletesDesktopFileAtomically()
     {
         string autostartDir = Path.Combine(_tempDir, "autostart");
+        Directory.CreateDirectory(autostartDir);
+        string legacyDesktopPath = Path.Combine(autostartDir, AvaloniaPlatformShellService.LegacyLinuxDesktopFileName);
+        File.WriteAllText(legacyDesktopPath, "[Desktop Entry]\nName=Ungenuity\n");
+
         var shell = new AvaloniaPlatformShellService(
             topLevelProvider: static () => null,
             enableStartupIntegration: true,
@@ -57,24 +61,32 @@ public sealed class MinimizedStartupTests : IDisposable
             linuxAutostartDirectoryOverride: autostartDir,
             isLinuxOverride: true);
 
+        Assert.Equal("io.github.omarafifi_1.Ungenuity.desktop", AvaloniaPlatformShellService.LinuxDesktopFileName);
         Assert.True(shell.SupportsLaunchOnStartup);
-        Assert.False(shell.IsLaunchOnStartupEnabled());
+        // Legacy ungenuity.desktop is recognized as enabled until migrated or disabled.
+        Assert.True(shell.IsLaunchOnStartupEnabled());
 
         shell.SetLaunchOnStartupEnabled(true, startMinimized: true);
         Assert.True(shell.IsLaunchOnStartupEnabled());
+        Assert.False(File.Exists(legacyDesktopPath));
 
         string desktopPath = Path.Combine(autostartDir, AvaloniaPlatformShellService.LinuxDesktopFileName);
         string minimizedContent = File.ReadAllText(desktopPath);
         Assert.Contains("Exec=\"/opt/ungenuity/Ungenuity\" --minimized", minimizedContent);
+        Assert.Contains("StartupWMClass=io.github.omarafifi_1.Ungenuity", minimizedContent);
 
         shell.SetLaunchOnStartupEnabled(true, startMinimized: false);
         string normalContent = File.ReadAllText(desktopPath);
         Assert.Contains("Exec=\"/opt/ungenuity/Ungenuity\"\n", normalContent);
+        Assert.Contains("StartupWMClass=io.github.omarafifi_1.Ungenuity", normalContent);
         Assert.DoesNotContain("--minimized", normalContent);
 
+        // Disabling deletes both reverse-DNS and legacy desktop files if present.
+        File.WriteAllText(legacyDesktopPath, "[Desktop Entry]\nName=Ungenuity\n");
         shell.SetLaunchOnStartupEnabled(false, startMinimized: false);
         Assert.False(shell.IsLaunchOnStartupEnabled());
         Assert.False(File.Exists(desktopPath));
+        Assert.False(File.Exists(legacyDesktopPath));
     }
 
     [Fact]

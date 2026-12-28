@@ -4,6 +4,7 @@ using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input.Platform;
 using Avalonia.Threading;
+using Ungenuity.Core.Models;
 using Ungenuity.Presentation.Services;
 #if WINDOWS
 using System.Security;
@@ -15,7 +16,8 @@ namespace Ungenuity.App.Avalonia.Services;
 public sealed class AvaloniaPlatformShellService : IPlatformShellService
 {
     public const string MinimizedArgument = AvaloniaCommandLineOptions.MinimizedArgument;
-    public const string LinuxDesktopFileName = "ungenuity.desktop";
+    public const string LinuxDesktopFileName = AppIdentity.LinuxDesktopFileName;
+    internal const string LegacyLinuxDesktopFileName = "ungenuity.desktop";
 
     private readonly Func<TopLevel?> _topLevelProvider;
     private readonly Action? _onShowMainWindow;
@@ -110,6 +112,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             "Comment=HyperX Cloud III Audio Control",
             $"Exec={execCommand}",
             "Icon=ungenuity",
+            $"StartupWMClass={AppIdentity.LinuxApplicationId}",
             "Terminal=false",
             "X-GNOME-Autostart-enabled=true",
             string.Empty);
@@ -125,7 +128,8 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
         if (_useLinuxAutostart && !string.IsNullOrWhiteSpace(_linuxAutostartDirectory))
         {
             string desktopPath = Path.Combine(_linuxAutostartDirectory, LinuxDesktopFileName);
-            return File.Exists(desktopPath);
+            string legacyDesktopPath = Path.Combine(_linuxAutostartDirectory, LegacyLinuxDesktopFileName);
+            return File.Exists(desktopPath) || File.Exists(legacyDesktopPath);
         }
 
 #if WINDOWS
@@ -281,11 +285,17 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
     private void SetLinuxAutostartEnabled(string autostartDir, bool enabled, bool startMinimized)
     {
         string desktopPath = Path.Combine(autostartDir, LinuxDesktopFileName);
+        string legacyDesktopPath = Path.Combine(autostartDir, LegacyLinuxDesktopFileName);
         if (!enabled)
         {
             if (File.Exists(desktopPath))
             {
                 File.Delete(desktopPath);
+            }
+
+            if (File.Exists(legacyDesktopPath))
+            {
+                File.Delete(legacyDesktopPath);
             }
 
             return;
@@ -310,6 +320,11 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             }
 
             File.Move(tempPath, desktopPath, overwrite: true);
+
+            if (File.Exists(legacyDesktopPath))
+            {
+                File.Delete(legacyDesktopPath);
+            }
         }
         catch
         {

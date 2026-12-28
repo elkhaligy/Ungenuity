@@ -439,6 +439,131 @@ public sealed class PipeWireEndpointServiceTests
         Assert.True(monitorProcess.HasExited);
     }
 
+    [Fact]
+    public async Task Monitor_IgnoresClientAndTransientFrames_DoesNotSelfTriggerSpawnLoop()
+    {
+        string currentDump = SamplePwDumpJson;
+        float currentPlaybackVolume = 0.80f;
+        int nextClientId = 500;
+        var monitorStream = new ChunkedMemoryStream();
+        FakeManagedLinuxProcess? monitorProcess = null;
+
+        void EmitClientChurn()
+        {
+            int clientId = Interlocked.Increment(ref nextClientId);
+            monitorStream.WriteChunk(Encoding.UTF8.GetBytes(
+                $"[{{\"id\":{clientId},\"type\":\"PipeWire:Interface:Client\",\"info\":{{\"props\":{{\"application.name\":\"pw-dump\"}}}}}}]\n"));
+            monitorStream.WriteChunk(Encoding.UTF8.GetBytes(
+                $"[{{\"id\":{clientId},\"info\":null}}]\n"));
+        }
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, args) =>
+            {
+                if (monitorProcess is not null)
+                {
+                    EmitClientChurn();
+                }
+
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    return new LinuxProcessResult(0, currentDump, string.Empty);
+                }
+
+                if (exe.EndsWith("wpctl", StringComparison.Ordinal) && args.Count == 2 && args[0] == "get-volume")
+                {
+                    return new LinuxProcessResult(
+                        0,
+                        $"Volume: {currentPlaybackVolume.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}\n",
+                        string.Empty);
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+            ManagedProcessFactory = (exe, args) =>
+            {
+                monitorProcess = new FakeManagedLinuxProcess(exe, args, monitorStream);
+                // Real pw-dump --monitor always emits the initial full-graph dump as its first frame
+                // immediately upon connecting, before subsequent client add/remove events arrive.
+                monitorStream.WriteChunk(Encoding.UTF8.GetBytes("""
+                    [
+                      { "id": 0, "type": "PipeWire:Interface:Core" },
+                      { "id": 29, "type": "PipeWire:Interface:Metadata", "props": { "metadata.name": "default" } },
+                      { "id": 40, "type": "PipeWire:Interface:Device" },
+                      { "id": 51, "type": "PipeWire:Interface:Node", "info": { "props": { "media.class": "Audio/Sink", "node.name": "alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo" } } },
+                      { "id": 900, "type": "PipeWire:Interface:Client" }
+                    ]
+                    """));
+                monitorStream.WriteChunk(Encoding.UTF8.GetBytes("\n"));
+                return monitorProcess;
+            },
+        };
+
+        using var service = new PipeWireEndpointService(
+            runner,
+            HeadsetAudioTarget.Cloud3Wired,
+            enableMonitoring: true,
+            monitorDebounceDelay: TimeSpan.FromMilliseconds(20));
+
+        var endpointsChangedCount = 0;
+        var volumeChangedTcs = new TaskCompletionSource<AudioVolumeChangedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var endpointsChangedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.EndpointsChanged += (_, _) =>
+        {
+            Interlocked.Increment(ref endpointsChangedCount);
+            endpointsChangedTcs.TrySetResult();
+        };
+        service.EndpointVolumeChanged += (_, e) => volumeChangedTcs.TrySetResult(e);
+
+        await service.FindHeadsetPlaybackEndpointAsync();
+        await service.GetMasterVolumeAsync("alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo");
+
+        Assert.NotNull(monitorProcess);
+
+        int baselineCommands = runner.ExecutedCommands.Count;
+
+        // Emit transient/unrelated frames that previously caused a ~250 ms self-triggering spawn loop.
+        monitorStream.WriteChunk(Encoding.UTF8.GetBytes(
+            """[{"id":901,"type":"PipeWire:Interface:Client","info":{"props":{"application.name":"wpctl"}}}]""" + "\n" +
+            """[{"id":901,"info":null}]""" + "\n" +
+            """[{"id":902,"type":"PipeWire:Interface:Link"}]""" + "\n" +
+            """[{"id":903,"type":"PipeWire:Interface:Port"}]""" + "\n" +
+            """[{"id":904,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Stream/Output/Audio","node.name":"app.stream"}}}]""" + "\n" +
+            """[{"id":904,"info":null}]""" + "\n" +
+            """[{"id":905,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Audio/Sink","node.name":"ungenuity.playback.eq"}}}]""" + "\n" +
+            """[{"id":905,"info":null}]""" + "\n" +
+            """[{"id":906,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"settings"}}]""" + "\n" +
+            """[{"id":51,"type":"PipeWire:Interface:Node","info":{"change-mask":["state"],"props":{"media.class":"Audio/Sink","node.name":"alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo"}}}]""" + "\n"));
+
+        await Task.Delay(200);
+        Assert.Equal(baselineCommands, runner.ExecutedCommands.Count);
+        Assert.Equal(0, Volatile.Read(ref endpointsChangedCount));
+
+        // Genuine volume/params update on a known hardware node triggers exactly one refresh
+        // and must NOT loop even though the refresh itself emits Client add/remove frames.
+        currentPlaybackVolume = 0.45f;
+        monitorStream.WriteChunk(Encoding.UTF8.GetBytes(
+            """[{"id":51,"type":"PipeWire:Interface:Node","info":{"change-mask":["params"],"props":{"media.class":"Audio/Sink","node.name":"alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo"}}}]""" + "\n"));
+
+        AudioVolumeChangedEventArgs volArgs = await volumeChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(0.45f, volArgs.MasterVolumeScalar, precision: 2);
+
+        await Task.Delay(200);
+        int afterOneRefresh = runner.ExecutedCommands.Count;
+        Assert.Equal(baselineCommands + 2, afterOneRefresh); // 1 pw-dump + 1 wpctl get-volume
+
+        // Genuine removal of a known hardware node triggers EndpointsChanged.
+        currentDump = SamplePwDumpJson.Replace("\"id\": 53", "\"id\": 63", StringComparison.Ordinal);
+        monitorStream.WriteChunk(Encoding.UTF8.GetBytes("""[{"id":53,"info":null}]""" + "\n"));
+        await endpointsChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(Volatile.Read(ref endpointsChangedCount) >= 1);
+
+        monitorStream.Complete();
+        service.Dispose();
+    }
+
     private sealed class ChunkedMemoryStream : Stream
     {
         private readonly Channel<byte[]> _channel = Channel.CreateUnbounded<byte[]>();

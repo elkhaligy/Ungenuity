@@ -1,4 +1,5 @@
 using Ungenuity.Core.Interfaces;
+using Ungenuity.Core.Models;
 using Ungenuity.Core.Models.Shortcuts;
 
 namespace Ungenuity.Audio.Linux.Input;
@@ -13,6 +14,9 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
     public const string DefaultUnsupportedReason =
         "Your desktop environment does not expose org.freedesktop.portal.GlobalShortcuts (supported on KDE Plasma 6, Hyprland, and GNOME 48+ on Wayland).";
     public const string DefaultUnsupportedBadge = "Portal Unsupported";
+    public const string MissingDesktopEntryBadge = "Desktop Entry Required";
+    public const string MissingDesktopEntryReason =
+        $"Linux global shortcuts require an installed {AppIdentity.LinuxDesktopFileName} entry so the desktop portal can identify Ungenuity (automatically provided by native packages, or place {AppIdentity.LinuxDesktopFileName} in ~/.local/share/applications/ for unpackaged builds).";
     public const string CheckingReason =
         "Checking desktop environment support for org.freedesktop.portal.GlobalShortcuts...";
     public const string CheckingBadge = "Checking";
@@ -358,6 +362,7 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
     {
         PortalProbeResult probeResult;
         string? initialSession = null;
+        string? unavailableBadge = DefaultUnsupportedBadge;
 
         try
         {
@@ -365,14 +370,63 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
             probeCts.CancelAfter(_probeTimeout);
 
             probeResult = await _transport.ConnectAndProbeAsync(probeCts.Token).ConfigureAwait(false);
-            if (probeResult.IsAvailable)
+            if (!probeResult.IsAvailable)
             {
-                initialSession = await _transport.CreateSessionAsync(probeCts.Token).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(initialSession))
+                PortalFailureKind probeFailure = probeResult.FailureKind != PortalFailureKind.None
+                    ? probeResult.FailureKind
+                    : TmdsDBusGlobalShortcutsTransport.ClassifyPortalError(
+                        probeResult.ErrorName,
+                        probeResult.ErrorMessage,
+                        probeResult.RegistryResult);
+
+                if (probeFailure == PortalFailureKind.AppIdRequired)
                 {
-                    probeResult = new PortalProbeResult(
-                        IsAvailable: false,
-                        UnavailableReason: DefaultUnsupportedReason);
+                    unavailableBadge = MissingDesktopEntryBadge;
+                    probeResult = probeResult with
+                    {
+                        FailureKind = PortalFailureKind.AppIdRequired,
+                        UnavailableReason = MissingDesktopEntryReason,
+                    };
+                }
+            }
+            else
+            {
+                PortalSessionResult sessionResult = await _transport.CreateSessionAsync(probeCts.Token)
+                    .ConfigureAwait(false);
+                if (sessionResult.Succeeded && !string.IsNullOrWhiteSpace(sessionResult.SessionHandle))
+                {
+                    initialSession = sessionResult.SessionHandle;
+                }
+                else
+                {
+                    PortalFailureKind sessionFailure = sessionResult.FailureKind != PortalFailureKind.None
+                        ? sessionResult.FailureKind
+                        : TmdsDBusGlobalShortcutsTransport.ClassifyPortalError(
+                            sessionResult.ErrorName,
+                            sessionResult.ErrorMessage,
+                            sessionResult.RegistryResult);
+
+                    if (sessionFailure == PortalFailureKind.AppIdRequired)
+                    {
+                        unavailableBadge = MissingDesktopEntryBadge;
+                        probeResult = new PortalProbeResult(
+                            IsAvailable: false,
+                            UnavailableReason: MissingDesktopEntryReason,
+                            FailureKind: PortalFailureKind.AppIdRequired,
+                            ErrorName: sessionResult.ErrorName,
+                            ErrorMessage: sessionResult.ErrorMessage,
+                            RegistryResult: sessionResult.RegistryResult);
+                    }
+                    else
+                    {
+                        probeResult = new PortalProbeResult(
+                            IsAvailable: false,
+                            UnavailableReason: DefaultUnsupportedReason,
+                            FailureKind: sessionFailure,
+                            ErrorName: sessionResult.ErrorName,
+                            ErrorMessage: sessionResult.ErrorMessage,
+                            RegistryResult: sessionResult.RegistryResult);
+                    }
                 }
             }
         }
@@ -384,13 +438,15 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
         {
             probeResult = new PortalProbeResult(
                 IsAvailable: false,
-                UnavailableReason: "Timed out probing org.freedesktop.portal.GlobalShortcuts on the session bus.");
+                UnavailableReason: "Timed out probing org.freedesktop.portal.GlobalShortcuts on the session bus.",
+                FailureKind: PortalFailureKind.TimedOut);
         }
         catch
         {
             probeResult = new PortalProbeResult(
                 IsAvailable: false,
-                UnavailableReason: DefaultUnsupportedReason);
+                UnavailableReason: DefaultUnsupportedReason,
+                FailureKind: PortalFailureKind.Failed);
         }
 
         if (!probeResult.IsAvailable)
@@ -398,7 +454,8 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
             SetUnavailableState(
                 string.IsNullOrWhiteSpace(probeResult.UnavailableReason)
                     ? DefaultUnsupportedReason
-                    : probeResult.UnavailableReason);
+                    : probeResult.UnavailableReason,
+                unavailableBadge);
             try
             {
                 await _transport.DisposeAsync().ConfigureAwait(false);
@@ -512,12 +569,26 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
         {
             using var createCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             createCts.CancelAfter(_probeTimeout);
-            existingSession = await _transport.CreateSessionAsync(createCts.Token).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(existingSession))
+            PortalSessionResult sessionResult = await _transport.CreateSessionAsync(createCts.Token)
+                .ConfigureAwait(false);
+            if (!sessionResult.Succeeded || string.IsNullOrWhiteSpace(sessionResult.SessionHandle))
             {
+                PortalFailureKind sessionFailure = sessionResult.FailureKind != PortalFailureKind.None
+                    ? sessionResult.FailureKind
+                    : TmdsDBusGlobalShortcutsTransport.ClassifyPortalError(
+                        sessionResult.ErrorName,
+                        sessionResult.ErrorMessage,
+                        sessionResult.RegistryResult);
+
+                if (sessionFailure == PortalFailureKind.AppIdRequired)
+                {
+                    SetUnavailableState(MissingDesktopEntryReason, MissingDesktopEntryBadge);
+                }
+
                 return;
             }
 
+            existingSession = sessionResult.SessionHandle;
             lock (_stateGate)
             {
                 if (IsDisposed)
@@ -629,7 +700,7 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
         }
     }
 
-    private void SetUnavailableState(string reason)
+    private void SetUnavailableState(string reason, string badgeText = DefaultUnsupportedBadge)
     {
         bool notify;
         lock (_stateGate)
@@ -642,7 +713,7 @@ public sealed class LinuxPortalGlobalShortcutService : IGlobalShortcutService, I
             _probed = true;
             _isSupported = false;
             _unavailableReason = reason;
-            _unavailableBadgeText = DefaultUnsupportedBadge;
+            _unavailableBadgeText = badgeText;
             _activeSessionHandle = null;
             _hasBoundShortcuts = false;
             _boundDefinitions = [];
