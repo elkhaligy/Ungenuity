@@ -99,7 +99,8 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
         bool redirectStandardError = false,
-        bool redirectStandardInput = false)
+        bool redirectStandardInput = false,
+        IReadOnlyDictionary<string, string>? environmentVariables = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -117,6 +118,17 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
         foreach (string arg in arguments)
         {
             startInfo.ArgumentList.Add(arg);
+        }
+
+        if (environmentVariables is not null)
+        {
+            foreach (KeyValuePair<string, string> entry in environmentVariables)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value is not null)
+                {
+                    startInfo.Environment[entry.Key] = entry.Value;
+                }
+            }
         }
 
         var process = new System.Diagnostics.Process { StartInfo = startInfo };

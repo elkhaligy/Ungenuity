@@ -54,7 +54,10 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private readonly ILinuxProcessRunner _processRunner;
     private readonly PipeWireEndpointService? _endpointService;
     private readonly string? _configuredRnNoisePath;
+    private readonly string? _appBaseDirectory;
+    private readonly string? _userHomeDirectory;
     private readonly Func<string, bool> _fileExists;
+    private readonly Func<string, string?> _environmentVariableReader;
     private readonly Func<string, int?> _wavChannelCountReader;
     private readonly TimeSpan _virtualNodePollInterval;
     private readonly TimeSpan _virtualNodePollTimeout;
@@ -98,7 +101,10 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         TimeSpan? virtualNodePollInterval = null,
         TimeSpan? virtualNodePollTimeout = null,
         TimeSpan? teardownHandoffDelay = null,
-        int? virtualNodePollMaxAttempts = null)
+        int? virtualNodePollMaxAttempts = null,
+        string? appBaseDirectory = null,
+        string? userHomeDirectory = null,
+        Func<string, string?>? environmentVariableReader = null)
     {
         _processRunner = processRunner ?? new LinuxProcessRunner();
         _endpointService = endpointService;
@@ -110,7 +116,10 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _configuredRnNoisePath = string.IsNullOrWhiteSpace(configuredRnNoisePath)
             ? null
             : configuredRnNoisePath.Trim();
+        _appBaseDirectory = appBaseDirectory;
+        _userHomeDirectory = userHomeDirectory;
         _fileExists = fileExists ?? File.Exists;
+        _environmentVariableReader = environmentVariableReader ?? Environment.GetEnvironmentVariable;
         _wavChannelCountReader = wavChannelCountReader ?? WavHeaderInspector.TryReadChannelCount;
 
         _virtualNodePollInterval = SanitizeNonNegative(virtualNodePollInterval ?? DefaultVirtualNodePollInterval);
@@ -291,7 +300,10 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     public string? ResolveRnNoisePluginPath() =>
         LinuxRnNoisePluginResolver.Resolve(
             configuredPath: _configuredRnNoisePath,
-            fileExists: _fileExists);
+            appBaseDirectory: _appBaseDirectory,
+            userHomeDirectory: _userHomeDirectory,
+            fileExists: _fileExists,
+            ladspaPathEnvironment: _environmentVariableReader(LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable) ?? string.Empty);
 
     public string? BuildPlaybackConfigContent(
         EqProfile eqProfile,
@@ -450,7 +462,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
                 "                    {\n" +
                 "                        type    = ladspa\n" +
                 "                        name    = rnnoise\n" +
-                $"                        plugin  = \"{EscapeSpaString(normalizedPluginPath)}\"\n" +
+                $"                        plugin = \"{LinuxRnNoisePluginResolver.PluginName}\"\n" +
                 "                        label   = noise_suppressor_mono\n" +
                 "                        control = {\n" +
                 $"                            \"VAD Threshold (%)\" = {FormatInvariant(DefaultVadThresholdPercent)}\n" +
@@ -750,7 +762,23 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _activeMicTopology = null;
 
         string pipewireExe = _processRunner.FindExecutable(PipeWireExecutable) ?? PipeWireExecutable;
-        _micProcess = StartPipeWireFilterChain(pipewireExe, MicConfigPath);
+        IReadOnlyDictionary<string, string>? environmentVariables = null;
+        if (rnNoiseActive && !string.IsNullOrWhiteSpace(rnNoisePluginPath))
+        {
+            string? existingLadspaPath = _environmentVariableReader(LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable);
+            string childLadspaPath = LinuxRnNoisePluginResolver.BuildChildLadspaPath(
+                rnNoisePluginPath,
+                existingLadspaPath ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(childLadspaPath))
+            {
+                environmentVariables = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    [LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable] = childLadspaPath,
+                };
+            }
+        }
+
+        _micProcess = StartPipeWireFilterChain(pipewireExe, MicConfigPath, environmentVariables);
         _lastMicConfigContent = content;
         _activeMicTopology = resolvedTopology;
 
@@ -779,11 +807,17 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         }
     }
 
-    private IManagedLinuxProcess StartPipeWireFilterChain(string pipewireExe, string configPath)
+    private IManagedLinuxProcess StartPipeWireFilterChain(
+        string pipewireExe,
+        string configPath,
+        IReadOnlyDictionary<string, string>? environmentVariables = null)
     {
         try
         {
-            return _processRunner.StartManaged(pipewireExe, ["-c", configPath]);
+            return _processRunner.StartManaged(
+                pipewireExe,
+                ["-c", configPath],
+                environmentVariables: environmentVariables);
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
         {

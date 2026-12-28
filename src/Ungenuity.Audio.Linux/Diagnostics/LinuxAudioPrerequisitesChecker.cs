@@ -92,7 +92,8 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
             configuredPath: _configuredRnNoisePath,
             appBaseDirectory: _appBaseDirectory,
             userHomeDirectory: _userHomeDirectory,
-            fileExists: _fileExists);
+            fileExists: _fileExists,
+            ladspaPathEnvironment: _environmentVariableReader(LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable) ?? string.Empty);
         bool isRnNoiseReady = rnNoisePath is not null;
         if (!isRnNoiseReady)
         {
@@ -140,7 +141,7 @@ public sealed class LinuxAudioPrerequisitesChecker : IAudioPrerequisitesChecker
             ChecklistItems =
             [
                 "• Ensure PipeWire and WirePlumber are running in your user session (Ungenuity never restarts your system daemon).",
-                "• Install noise-suppression-for-voice (librnnoise_ladspa.so) in /usr/lib/ladspa or ~/.local/lib/ladspa for RNNoise mic denoising.",
+                "• RNNoise (librnnoise_ladspa.so) is resolved from bundled /usr/lib/ungenuity/ladspa, LADSPA_PATH, /usr/lib/ladspa, /usr/lib64/ladspa, /usr/local/lib/ladspa, or ~/.ladspa.",
                 "• Install 60-ungenuity.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/) for non-root /dev/hidraw headset access.",
                 "• For HeSuVi virtual surround, select a 14-channel HeSuVi HRIR .wav (or 2-channel stereo IR .wav) in Spatial Audio.",
             ],

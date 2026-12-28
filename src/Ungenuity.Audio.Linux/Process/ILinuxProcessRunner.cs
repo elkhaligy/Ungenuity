@@ -35,7 +35,8 @@ public interface ILinuxProcessRunner
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
         bool redirectStandardError = false,
-        bool redirectStandardInput = false);
+        bool redirectStandardInput = false,
+        IReadOnlyDictionary<string, string>? environmentVariables = null);
 
     string? FindExecutable(string executableName);
 }

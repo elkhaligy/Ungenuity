@@ -111,7 +111,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             "Name=Ungenuity",
             "Comment=HyperX Cloud III Audio Control",
             $"Exec={execCommand}",
-            "Icon=ungenuity",
+            $"Icon={AppIdentity.LinuxApplicationId}",
             $"StartupWMClass={AppIdentity.LinuxApplicationId}",
             "Terminal=false",
             "X-GNOME-Autostart-enabled=true",

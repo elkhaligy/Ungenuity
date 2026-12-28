@@ -1,0 +1,79 @@
+name: ungenuity
+arch: amd64
+platform: linux
+version: "3.0.0"
+release: "1"
+section: sound
+priority: optional
+maintainer: "Omar Afifi <omarafifi-1@users.noreply.github.com>"
+description: |
+  Ungenuity — HyperX USB and wireless headset control utility.
+  Native USB HID controls, 10-band PipeWire EQ, bundled RNNoise AI mic DSP,
+  HeSuVi spatial audio convolution, and profile management.
+homepage: "https://github.com/omarafifi-1/Ungenuity"
+license: "GPL-3.0-only"
+
+contents:
+  - src: artifacts/publish/linux-x64/
+    dst: /usr/lib/ungenuity
+    type: tree
+
+  - src: /usr/lib/ungenuity/Ungenuity
+    dst: /usr/bin/ungenuity
+    type: symlink
+
+  - src: artifacts/linux-rnnoise/librnnoise_ladspa.so
+    dst: /usr/lib/ungenuity/ladspa/librnnoise_ladspa.so
+    file_info:
+      mode: 0644
+
+  - src: packaging/linux/io.github.omarafifi_1.Ungenuity.desktop
+    dst: /usr/share/applications/io.github.omarafifi_1.Ungenuity.desktop
+    file_info:
+      mode: 0644
+
+  - src: src/Ungenuity.App.Avalonia/Assets/Icons/ungenuity-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.omarafifi_1.Ungenuity.png
+    file_info:
+      mode: 0644
+
+  - src: packaging/linux/60-ungenuity.rules
+    dst: /usr/lib/udev/rules.d/60-ungenuity.rules
+    file_info:
+      mode: 0644
+
+  - src: LICENCE
+    dst: /usr/share/doc/ungenuity/LICENSE
+    file_info:
+      mode: 0644
+
+  - src: packaging/linux/THIRD-PARTY-LICENSES.txt
+    dst: /usr/share/doc/ungenuity/THIRD-PARTY-LICENSES.txt
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  postremove: packaging/linux/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - pipewire
+      - pipewire-bin
+      - wireplumber
+      - libfontconfig1
+      - libudev1
+  rpm:
+    depends:
+      - pipewire
+      - pipewire-utils
+      - wireplumber
+      - fontconfig
+      - systemd-libs
+  archlinux:
+    depends:
+      - pipewire
+      - wireplumber
+      - fontconfig
+      - systemd-libs

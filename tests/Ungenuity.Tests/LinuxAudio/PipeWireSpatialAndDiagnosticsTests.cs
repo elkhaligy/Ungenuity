@@ -45,29 +45,87 @@ public sealed class PipeWireSpatialAndDiagnosticsTests : IDisposable
     }
 
     [Fact]
-    public void LinuxRnNoisePluginResolver_ChecksAllEightCandidatePathsInDeterministicOrder()
+    public void LinuxRnNoisePluginResolver_ChecksBundledLadspaPathAndSystemCandidatesInOrder()
     {
         string configured = "/custom/librnnoise_ladspa.so";
         string appBase = "/app/base";
         string home = "/home/tester";
+        string envLadspa = "/opt/env-ladspa:/srv/more-ladspa:~/my-ladspa";
 
-        IReadOnlyList<string> paths = LinuxRnNoisePluginResolver.GetSearchPaths(configured, appBase, home);
-        Assert.Equal(8, paths.Count);
-        Assert.Equal(configured, paths[0]);
-        Assert.Equal(Path.Combine(appBase, "plugins", "librnnoise_ladspa.so"), paths[1]);
-        Assert.Equal("/usr/lib/ungenuity/plugins/librnnoise_ladspa.so", paths[2]);
-        Assert.Equal("/opt/ungenuity/plugins/librnnoise_ladspa.so", paths[3]);
-        Assert.Equal("/usr/lib/ladspa/librnnoise_ladspa.so", paths[4]);
-        Assert.Equal("/usr/lib64/ladspa/librnnoise_ladspa.so", paths[5]);
-        Assert.Equal("/usr/local/lib/ladspa/librnnoise_ladspa.so", paths[6]);
-        Assert.Equal(Path.Combine(home, ".local", "lib", "ladspa", "librnnoise_ladspa.so"), paths[7]);
-
-        string? resolved = LinuxRnNoisePluginResolver.Resolve(
+        IReadOnlyList<string> paths = LinuxRnNoisePluginResolver.GetSearchPaths(
             configured,
             appBase,
             home,
-            fileExists: p => p is "/usr/lib/ladspa/librnnoise_ladspa.so" or "/usr/local/lib/ladspa/librnnoise_ladspa.so");
-        Assert.Equal("/usr/lib/ladspa/librnnoise_ladspa.so", resolved);
+            ladspaPathEnvironment: envLadspa);
+
+        Assert.Equal(10, paths.Count);
+        Assert.Equal(configured, paths[0]);
+        Assert.Equal(Path.Combine(appBase, "ladspa", "librnnoise_ladspa.so"), paths[1]);
+        Assert.Equal("/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so", paths[2]);
+        Assert.Equal(Path.Combine("/opt/env-ladspa", "librnnoise_ladspa.so"), paths[3]);
+        Assert.Equal(Path.Combine("/srv/more-ladspa", "librnnoise_ladspa.so"), paths[4]);
+        Assert.Equal(Path.Combine(home, "my-ladspa", "librnnoise_ladspa.so"), paths[5]);
+        Assert.Equal("/usr/lib/ladspa/librnnoise_ladspa.so", paths[6]);
+        Assert.Equal("/usr/lib64/ladspa/librnnoise_ladspa.so", paths[7]);
+        Assert.Equal("/usr/local/lib/ladspa/librnnoise_ladspa.so", paths[8]);
+        Assert.Equal(Path.Combine(home, ".ladspa", "librnnoise_ladspa.so"), paths[9]);
+
+        // Bundled system path takes precedence over LADSPA_PATH and /usr/lib/ladspa.
+        string? bundledResolved = LinuxRnNoisePluginResolver.Resolve(
+            configuredPath: null,
+            appBaseDirectory: appBase,
+            userHomeDirectory: home,
+            fileExists: p =>
+                p == "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so" ||
+                p == Path.Combine("/opt/env-ladspa", "librnnoise_ladspa.so") ||
+                p == "/usr/lib/ladspa/librnnoise_ladspa.so",
+            ladspaPathEnvironment: envLadspa);
+        Assert.Equal("/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so", bundledResolved);
+
+        // App-base bundled path takes precedence over /usr/lib/ungenuity/ladspa.
+        string appBundled = Path.Combine(appBase, "ladspa", "librnnoise_ladspa.so");
+        string? appResolved = LinuxRnNoisePluginResolver.Resolve(
+            configuredPath: null,
+            appBaseDirectory: appBase,
+            userHomeDirectory: home,
+            fileExists: p => p == appBundled || p == "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so",
+            ladspaPathEnvironment: string.Empty);
+        Assert.Equal(appBundled, appResolved);
+
+        // LADSPA_PATH takes precedence over standard system directories.
+        string envCandidate = Path.Combine("/opt/env-ladspa", "librnnoise_ladspa.so");
+        string? envResolved = LinuxRnNoisePluginResolver.Resolve(
+            configuredPath: null,
+            appBaseDirectory: appBase,
+            userHomeDirectory: home,
+            fileExists: p => p == envCandidate || p == "/usr/lib/ladspa/librnnoise_ladspa.so",
+            ladspaPathEnvironment: envLadspa);
+        Assert.Equal(envCandidate, envResolved);
+
+        // Standard /usr/lib/ladspa fallback works when bundled and LADSPA_PATH entries are absent.
+        string? systemResolved = LinuxRnNoisePluginResolver.Resolve(
+            configured,
+            appBase,
+            home,
+            fileExists: p => p is "/usr/lib/ladspa/librnnoise_ladspa.so" or "/usr/local/lib/ladspa/librnnoise_ladspa.so",
+            ladspaPathEnvironment: string.Empty);
+        Assert.Equal("/usr/lib/ladspa/librnnoise_ladspa.so", systemResolved);
+    }
+
+    [Fact]
+    public void LinuxRnNoisePluginResolver_BuildChildLadspaPath_PrependsAndDeduplicates()
+    {
+        Assert.Equal(
+            "/usr/lib/ungenuity/ladspa",
+            LinuxRnNoisePluginResolver.BuildChildLadspaPath(
+                "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so",
+                existingLadspaPath: string.Empty));
+
+        Assert.Equal(
+            "/usr/lib/ungenuity/ladspa:/usr/lib/ladspa:/opt/custom/ladspa",
+            LinuxRnNoisePluginResolver.BuildChildLadspaPath(
+                "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so",
+                existingLadspaPath: "/usr/lib/ladspa:/usr/lib/ungenuity/ladspa/:/opt/custom/ladspa:/usr/lib/ladspa"));
     }
 
     [Fact]
@@ -77,7 +135,7 @@ public sealed class PipeWireSpatialAndDiagnosticsTests : IDisposable
 
         var readyChecker = new LinuxAudioPrerequisitesChecker(
             runner,
-            fileExists: p => p is "/usr/lib/ladspa/librnnoise_ladspa.so" or LinuxAudioPrerequisitesChecker.SystemUdevRulePath,
+            fileExists: p => p is "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so" or LinuxAudioPrerequisitesChecker.SystemUdevRulePath,
             pathExists: p => p.EndsWith("pipewire-0", StringComparison.Ordinal),
             environmentVariableReader: name => name == "XDG_RUNTIME_DIR" ? "/run/user/1000" : null);
 
@@ -86,12 +144,28 @@ public sealed class PipeWireSpatialAndDiagnosticsTests : IDisposable
         Assert.Equal("PipeWire", ready.DspBackendShortName);
         Assert.True(ready.IsDspBackendReady);
         Assert.True(ready.IsMicNoiseSuppressionReady);
-        Assert.Equal("/usr/lib/ladspa/librnnoise_ladspa.so", ready.MicNoiseSuppressionPluginPath);
+        Assert.Equal("/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so", ready.MicNoiseSuppressionPluginPath);
         Assert.True(ready.IsSpatialToolAvailable);
         Assert.False(ready.RequiresDspConfigLink);
         Assert.False(ready.SupportsSpatialTool);
         Assert.Empty(ready.Warnings);
         Assert.NotEmpty(ready.ChecklistItems);
+
+        // LADSPA_PATH directory is respected during prerequisite checks.
+        string envLadspaCandidate = Path.Combine("/opt/extra-ladspa", "librnnoise_ladspa.so");
+        var envLadspaChecker = new LinuxAudioPrerequisitesChecker(
+            runner,
+            fileExists: p => p == envLadspaCandidate || p == LinuxAudioPrerequisitesChecker.SystemUdevRulePath,
+            pathExists: p => p.EndsWith("pipewire-0", StringComparison.Ordinal),
+            environmentVariableReader: name => name switch
+            {
+                "XDG_RUNTIME_DIR" => "/run/user/1000",
+                "LADSPA_PATH" => "/opt/extra-ladspa",
+                _ => null,
+            });
+        AudioDiagnosticStatus envLadspaStatus = envLadspaChecker.Check();
+        Assert.True(envLadspaStatus.IsMicNoiseSuppressionReady);
+        Assert.Equal(envLadspaCandidate, envLadspaStatus.MicNoiseSuppressionPluginPath);
 
         // Missing socket falls back to pw-dump probe; missing udev rule produces non-optional warning.
         runner.CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)

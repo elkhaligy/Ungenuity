@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ungenuity
+GenericName=HyperX Headset Control
+Comment=Native USB HID control, 10-band EQ, RNNoise mic DSP, and spatial audio for HyperX headsets
+Exec=/usr/bin/ungenuity
+Icon=io.github.omarafifi_1.Ungenuity
+StartupWMClass=io.github.omarafifi_1.Ungenuity
+Categories=AudioVideo;Audio;Utility;
+Keywords=HyperX;Headset;Audio;Equalizer;PipeWire;Sidetone;
+Terminal=false

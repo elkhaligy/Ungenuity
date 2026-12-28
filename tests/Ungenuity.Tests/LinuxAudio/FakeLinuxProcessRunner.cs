@@ -42,6 +42,8 @@ internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
 
     public IReadOnlyList<string> Arguments { get; }
 
+    public IReadOnlyDictionary<string, string>? EnvironmentVariables { get; set; }
+
     public int? ProcessId { get; set; } = 12345;
 
     public bool HasExited { get; set; }
@@ -131,11 +133,17 @@ internal sealed class FakeLinuxProcessRunner : ILinuxProcessRunner
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
         bool redirectStandardError = false,
-        bool redirectStandardInput = false)
+        bool redirectStandardInput = false,
+        IReadOnlyDictionary<string, string>? environmentVariables = null)
     {
         FakeManagedLinuxProcess process = ManagedProcessFactory is not null
             ? ManagedProcessFactory(fileName, arguments)
             : new FakeManagedLinuxProcess(fileName, arguments, redirectStandardInput: redirectStandardInput);
+
+        if (environmentVariables is not null)
+        {
+            process.EnvironmentVariables = new Dictionary<string, string>(environmentVariables, StringComparer.Ordinal);
+        }
 
         lock (StartedProcesses)
         {

@@ -2,7 +2,7 @@
 
 A lightweight, open-source desktop utility for **HyperX USB & wireless headsets** built with C#, .NET 10, and **Avalonia 12** — replacing HyperX NGENUITY with native USB HID hardware controls, 10-band Equalizer APO DSP, RNNoise AI microphone noise cancellation, spatial audio switching, global custom keybinds, and instant profile management.
 
-Official **Windows `x64`** builds ship as an installer and portable ZIP on the [Releases](../../releases) page. **Linux `x64`** builds from source with the native Avalonia UI and USB HID controls (host audio/DSP integrations are planned).
+Official **Windows `x64`** builds ship as an Inno Setup installer (`.exe`), and **Linux `x64`** builds ship as native `.deb`, `.rpm`, and `.pkg.tar.zst` packages on the [Releases](../../releases) page (with bundled RNNoise LADSPA plugin and automatic udev rules).
 
 ## Screenshots
 
@@ -49,26 +49,44 @@ All supported headsets include software 10-band EQ, mic DSP, spatial audio, and 
 - **Microphone DSP & Live Metering (Windows):** Master mic gain, **RNNoise** AI noise suppression, configurable High-Pass rumble filter (`60–160 Hz`), 3-band voice tone EQ, mic preamp, and scoped live peak metering (active only while the Microphone tab is open to keep idle CPU near zero).
 - **Spatial Audio Switching (Windows):** Switch between **Off**, **DTS Headphone:X**, **Windows Sonic**, and **HeSuVi** custom HRTF profiles. Audio endpoints match by hardware interface ID and endpoint GUID, so settings survive Windows display-language differences, `Headphones` vs. `Speakers` naming, and USB port changes.
 - **Profiles, System Tray & Silent Startup:** Includes `Flat`, `Competitive FPS`, `Music`, and `Voice / Calls` presets plus custom profiles, automatic re-apply on USB reconnect/wake, hot-plug detection via **Reconnect**, single-instance window focus, a system-tray pause toggle for keybinds, and optional **Launch on Startup** with **Start minimized to system tray** (`--minimized`).
-- **Built-In Updater:** Checks GitHub Releases automatically (toggleable, with **Skip** support). Installed Windows builds download and verify installers against `SHA256SUMS.txt` before performing a silent in-place upgrade; portable and Linux builds open the release page in your browser.
+- **Built-In Updater:** Checks GitHub Releases automatically (toggleable, with **Skip** support). Installed Windows builds download and verify installers against `SHA256SUMS.txt` before performing a silent in-place upgrade; Linux and dev builds open the release page in your browser.
 
 ## Installation
 
-### Option A — Windows Installer (Recommended)
+### Windows `x64` (Inno Setup Installer)
 
-1. Download and run **`Ungenuity-Setup-v2.4.0-win-x64.exe`** from the [Releases](../../releases) page.
+1. Download and run **`Ungenuity-Setup-v3.0.0-win-x64.exe`** from the [Releases](../../releases) page.
 2. Follow the setup wizard. It installs a single-file `Ungenuity.exe` and can optionally download and configure the companion Windows audio tools automatically:
    - **Equalizer APO** *(Software EQ & Mic DSP)* — Check your headset's **Playback** and **Microphone** devices when its Device Selector opens, then reboot if prompted.
    - **SoundVolumeView** *(Spatial Audio switching)* — Configured automatically.
    - **RNNoise** *(AI mic noise cancellation)* — Configured automatically.
 3. Future upgrades and uninstalls keep your saved profiles and keybinds in `%AppData%\Ungenuity\` intact.
 
-### Option B — Portable ZIP
+### Linux `x64` (Native Packages — PipeWire)
 
-1. Download **`Ungenuity-v2.4.0-win-x64-portable.zip`** from the [Releases](../../releases) page.
-2. Extract to any user-writable folder (e.g., `C:\Tools\Ungenuity\`) and run `Ungenuity.exe`.
+Download the package for your distribution from the [Releases](../../releases) page and install it:
+
+- **Debian / Ubuntu (`.deb`):**
+  ```bash
+  sudo apt install ./ungenuity_3.0.0_amd64.deb
+  ```
+- **Fedora / RHEL / openSUSE (`.rpm`):**
+  ```bash
+  sudo dnf install ./ungenuity-3.0.0-1.x86_64.rpm
+  ```
+- **Arch Linux / CachyOS / EndeavourOS (`.pkg.tar.zst`):**
+  ```bash
+  sudo pacman -U ./ungenuity-3.0.0-1-x86_64.pkg.tar.zst
+  ```
+
+**Linux package notes:**
+- Bundles `librnnoise_ladspa.so` (`v1.22`) under `/usr/lib/ungenuity/ladspa/` so it never conflicts with distro `noise-suppression-for-voice` packages in `/usr/lib/ladspa/`.
+- Automatically installs `/usr/lib/udev/rules.d/60-ungenuity.rules` for non-root `/dev/hidraw` access to all 5 supported HyperX headsets (unplug and replug your headset/dongle if it was already connected).
+- Uses PipeWire + WirePlumber via standalone managed `pipewire -c` filter-chain processes without modifying or restarting your system daemon.
+- **Global Custom Keybinds** is currently **Windows-only** and hidden on Linux.
 
 <details>
-<summary>Manual Prerequisite Setup (Portable / Offline Windows Users)</summary>
+<summary>Manual Prerequisite Setup (Offline Windows Users)</summary>
 
 1. **Equalizer APO (Optional — Required for Software EQ, HeSuVi & Mic DSP):**
    - Install [Equalizer APO 1.4.2](https://sourceforge.net/projects/equalizerapo/files/1.4.2/) and attach it in its Device Selector to your headset's playback and microphone devices, then reboot.
@@ -90,7 +108,11 @@ All supported headsets include software 10-band EQ, mic DSP, spatial audio, and 
 Because Ungenuity is an unsigned independent open-source release, **Windows Defender SmartScreen** may show an *"Unknown publisher"* prompt. You can verify every download against `SHA256SUMS.txt` on the [Releases](../../releases) page:
 
 ```powershell
-Get-FileHash .\Ungenuity-Setup-v2.4.0-win-x64.exe, .\Ungenuity-v2.4.0-win-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\Ungenuity-Setup-v3.0.0-win-x64.exe -Algorithm SHA256
+```
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
 ## Troubleshooting
@@ -115,7 +137,6 @@ Want to report a firmware quirk or help add support for another HyperX USB/wirel
 ## Roadmap
 
 - **Additional HyperX USB & Wireless Headsets (Community-Driven):** Adding new models depends on real hardware dumps and testers—priority targets include **Cloud II Wireless (HP `03F0` DTS revision)**, Cloud Core Wireless, Cloud Flight / Flight S, Cloud Stinger Core / Stinger 2 Wireless, and Cloud II Wired (USB DAC).
-- **Linux Host DSP & Packaging:** PipeWire / EasyEffects integration for host-side EQ and RNNoise mic DSP alongside `.deb` / AppImage releases.
 - **Out of Scope:** Pure 3.5 mm analog headsets without a USB DAC or wireless dongle expose no USB HID interface and cannot be controlled over HID.
 
 ## Building & Packaging from Source
@@ -123,21 +144,21 @@ Want to report a firmware quirk or help add support for another HyperX USB/wirel
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/) on Windows 10/11 (`x64`) or Linux (`x64`).
 
 ```powershell
-git clone [https://github.com/omarafifi-1/Ungenuity.git](https://github.com/omarafifi-1/Ungenuity.git)
+git clone https://github.com/omarafifi-1/Ungenuity.git
 cd Ungenuity
 dotnet build Ungenuity.sln
-dotnet vstest tests/Ungenuity.Tests/bin/Debug/net10.0-windows/Ungenuity.Tests.dll
+dotnet vstest tests/Ungenuity.Tests/bin/Debug/net10.0/Ungenuity.Tests.dll
 dotnet run --project src/Ungenuity.App.Avalonia
 ```
 
 ### Automated Release Build (Windows `x64`)
 
-Versions are managed centrally in `Directory.Build.props` and picked up by the app, Inno Setup installer, and release packager:
+Versions are managed centrally in `Directory.Build.props` and kept in sync across the app, Inno Setup installer, `nfpm` Linux packaging, and release scripts:
 
 ```powershell
-# Runs unit tests, single-file publish, portable ZIP, Inno Setup installer, and SHA256SUMS.txt
+# Runs unit tests, single-file publish, Inno Setup installer, and SHA256SUMS.txt
 # Requires Inno Setup 6.6+ / 7 (ISCC.exe)
-.\scripts\build-release.ps1 -Version 2.4.0
+.\scripts\build-release.ps1 -Version 3.0.0
 ```
 
 <details>
@@ -147,8 +168,8 @@ Versions are managed centrally in `Directory.Build.props` and picked up by the a
 # Windows x64 (single-file self-contained Ungenuity.exe)
 dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Release -f net10.0-windows -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugSymbols=false -p:DebugType=none
 
-# Linux x64 (framework-dependent)
-dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Release -f net10.0-windows -r linux-x64 --self-contained false
+# Linux x64 (self-contained)
+dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -p:DebugSymbols=false -p:DebugType=none
 ```
 
 - `Directory.Build.props` — Single-source-of-truth MSBuild version metadata shared across projects, installer, and release scripts.
@@ -156,16 +177,16 @@ dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Relea
 - `src/Ungenuity.Presentation` — Shared cross-platform MVVM ViewModels and presentation services.
 - `src/Ungenuity.Hardware.Hid` — HidSharp Feature & Interrupt transports (`HidInterruptSession`), Windows overlapped single-handle HID transport (`KingstonHidSession`), `FileHidTraceLogger`, `HeadsetDriverRegistry`, and HyperX drivers (`Cloud3Wired`, `Cloud3Wireless`, `Cloud3SWireless`, `CloudAlphaWireless`, `Cloud2WirelessKingston`).
 - `src/Ungenuity.Audio.Windows` — Atomic Equalizer APO writer (`{ENDPOINT_GUID}` scoping), NAudio MTA COM dispatcher, synthesized PCM confirmation cues, locale-independent endpoint matching, `SpatialAudioService`, and JSON profile storage.
-- `src/Ungenuity.App.Avalonia` — Primary cross-platform Avalonia 12 desktop client (`win-x64` & `linux-x64`), passive Win32 Raw Input (`RIDEV_INPUTSINK`) global keybinds, system tray, and single-instance coordinator.
-- `src/Ungenuity.App` — Legacy WPF Windows client retained as a fallback.
-- `tests/Ungenuity.Tests` — Unit, architecture-boundary, version-invariant, keybind, single-instance, and COM regression tests.
-- `installer/Ungenuity.iss` & `scripts/build-release.ps1` — Inno Setup installer and test-gated release packager.
+- `src/Ungenuity.Audio.Linux` — PipeWire / WirePlumber endpoint matching, standalone `pipewire -c` filter-chain DSP writer, live `pw-cli` updates, bundled RNNoise LADSPA resolver, HeSuVi convolution, and diagnostics.
+- `src/Ungenuity.App.Avalonia` — Primary cross-platform Avalonia 12 desktop client (`win-x64` & `linux-x64`), passive Win32 Raw Input (`RIDEV_INPUTSINK`) global keybinds (Windows), system tray, and single-instance coordinator.
+- `tests/Ungenuity.Tests` & `tests/Ungenuity.Tests.Windows` — Cross-platform and Windows unit, architecture-boundary, packaging, version-invariant, keybind, single-instance, and COM regression tests.
+- `installer/Ungenuity.iss`, `packaging/linux/`, & `scripts/build-release.ps1` — Inno Setup Windows installer, `nfpm` Linux packaging (`.deb` / `.rpm` / `.pkg.tar.zst`), udev rules, desktop entry, and test-gated release packager.
 
 </details>
 
 ## Third-Party Components & Attribution
 
-Ungenuity does **not** bundle third-party binaries in this repository or its release archives. Optional companion tools installed via the Windows setup wizard are downloaded directly from their official maintainers:
+Windows release builds do **not** bundle third-party binaries; optional companion tools installed via the Windows setup wizard are downloaded directly from their official maintainers. Linux packages (`.deb`, `.rpm`, `.pkg.tar.zst`) bundle the unmodified `librnnoise_ladspa.so` (`v1.22`) binary under `/usr/lib/ungenuity/ladspa/` with attribution in `/usr/share/doc/ungenuity/THIRD-PARTY-LICENSES.txt`:
 
 - **Equalizer APO** — [`GPL-2.0-or-later`](https://sourceforge.net/projects/equalizerapo/)
 - **RNNoise VST (`noise-suppression-for-voice`)** — [`GPL-3.0-only`](https://github.com/werman/noise-suppression-for-voice)

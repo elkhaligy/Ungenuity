@@ -618,6 +618,8 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         Assert.True(idxMid < idxHigh);
         Assert.True(idxHigh < idxPreamp);
 
+        Assert.Contains("plugin = \"librnnoise_ladspa\"", config);
+        Assert.DoesNotContain(fakeSo, config);
         Assert.Contains("\"VAD Threshold (%)\" = 50", config);
         Assert.Contains("label   = noise_suppressor_mono", config);
         Assert.Contains("rnnoise:Output\" input = \"mic_hpf:In", config);
@@ -648,6 +650,66 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         writer.Dispose();
         Assert.True(runner.StartedProcesses[1].HasExited);
         Assert.True(runner.StartedProcesses[2].HasExited);
+    }
+
+    [Fact]
+    public async Task MicPipeline_PropagatesLadspaPathToChildProcessAndUsesPluginName()
+    {
+        var runner = new FakeLinuxProcessRunner();
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            fileExists: p => p == LinuxRnNoisePluginResolver.BundledSystemPluginPath,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 2,
+            appBaseDirectory: "/opt/app",
+            userHomeDirectory: "/home/tester",
+            environmentVariableReader: name => name == LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable
+                ? "/usr/lib/ladspa:/custom/ladspa"
+                : null);
+
+        var rnNoiseSettings = MicDspSettings.Default with { RnNoiseEnabled = true };
+        await writer.ApplyMicDspAsync(rnNoiseSettings);
+
+        string micConfig = await File.ReadAllTextAsync(writer.MicConfigPath);
+        Assert.Contains("plugin = \"librnnoise_ladspa\"", micConfig);
+        Assert.DoesNotContain("/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so", micConfig);
+
+        Assert.Single(runner.StartedProcesses);
+        Assert.NotNull(runner.StartedProcesses[0].EnvironmentVariables);
+        Assert.Equal(
+            "/usr/lib/ungenuity/ladspa:/usr/lib/ladspa:/custom/ladspa",
+            runner.StartedProcesses[0].EnvironmentVariables![LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable]);
+
+        // Playback filter-chain process must NOT receive LADSPA_PATH override.
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 3.0)));
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.Null(runner.StartedProcesses[1].EnvironmentVariables);
+
+        // Disabling RNNoise while keeping gain active must NOT inject LADSPA_PATH override.
+        await writer.ApplyMicDspAsync(MicDspSettings.Default with { RnNoiseEnabled = false, GainDb = 2.0 });
+        Assert.Equal(3, runner.StartedProcesses.Count);
+        Assert.Null(runner.StartedProcesses[2].EnvironmentVariables);
+
+        // When LADSPA_PATH is unset, child process receives only the resolved plugin parent directory.
+        using var cleanEnvWriter = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: Path.Combine(_tempDir, "clean-env"),
+            fileExists: p => p == LinuxRnNoisePluginResolver.BundledSystemPluginPath,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 2,
+            appBaseDirectory: "/opt/app",
+            userHomeDirectory: "/home/tester",
+            environmentVariableReader: _ => null);
+
+        await cleanEnvWriter.ApplyMicDspAsync(rnNoiseSettings);
+        Assert.Equal(4, runner.StartedProcesses.Count);
+        Assert.NotNull(runner.StartedProcesses[3].EnvironmentVariables);
+        Assert.Equal(
+            "/usr/lib/ungenuity/ladspa",
+            runner.StartedProcesses[3].EnvironmentVariables![LinuxRnNoisePluginResolver.LadspaPathEnvironmentVariable]);
     }
 
     [Fact]
