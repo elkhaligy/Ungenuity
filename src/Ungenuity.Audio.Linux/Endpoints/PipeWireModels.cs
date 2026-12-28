@@ -20,7 +20,9 @@ internal sealed record PipeWireNodeInfo(
     int? DeviceId,
     int? VendorId,
     int? ProductId,
-    bool IsDefault)
+    bool IsDefault,
+    float? VolumeScalar = null,
+    bool? IsMuted = null)
 {
     public const string VirtualNodePrefix = "ungenuity.";
 

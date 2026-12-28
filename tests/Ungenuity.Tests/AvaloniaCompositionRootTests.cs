@@ -4,7 +4,6 @@ using Ungenuity.App.Avalonia.Services.Fallback;
 using Ungenuity.Audio.Linux.Diagnostics;
 using Ungenuity.Audio.Linux.Dsp;
 using Ungenuity.Audio.Linux.Endpoints;
-using Ungenuity.Audio.Linux.Input;
 using Ungenuity.Audio.Linux.Process;
 using Ungenuity.Audio.Linux.Spatial;
 using Ungenuity.Core.Interfaces;
@@ -189,10 +188,53 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.IsType<PipeWireSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
         Assert.IsType<LinuxAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
         Assert.IsType<LinuxAudioBackendToolsService>(provider.GetRequiredService<IAudioBackendToolsService>());
-        Assert.IsType<LinuxPortalGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
-        Assert.IsType<LinuxShortcutAudioCueService>(provider.GetRequiredService<IShortcutAudioCueService>());
+        var shortcutService = Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
+        Assert.False(shortcutService.IsSupported);
+        Assert.False(shortcutService.IsEnabled);
+        Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
         Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
         Assert.NotNull(provider.GetRequiredService<MainViewModel>());
+    }
+
+    [Fact]
+    public async Task LinuxLiveCompositionRoot_HidesCustomKeybindsNavAndUsesNoOpShortcutsWithoutBackgroundTasks()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "linux-noop-shortcuts-profiles.json");
+        await using ServiceProvider linuxProvider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath,
+            isLinuxOverride: true);
+
+        var shortcutService = Assert.IsType<NoOpGlobalShortcutService>(linuxProvider.GetRequiredService<IGlobalShortcutService>());
+        Assert.False(shortcutService.IsSupported);
+        Assert.False(shortcutService.IsEnabled);
+        Assert.Same(NoOpShortcutAudioCueService.Instance, linuxProvider.GetRequiredService<IShortcutAudioCueService>());
+
+        var linuxMainVm = linuxProvider.GetRequiredService<MainViewModel>();
+        Assert.False(linuxMainVm.ShowCustomKeybindsNav);
+        Assert.False(linuxMainVm.IsShortcutsSupported);
+        Assert.False(linuxMainVm.CustomKeybinds.IsShortcutsSupported);
+
+        linuxMainVm.NavigateToTabCommand.Execute(MainViewModel.CustomKeybindsTabIndex);
+        Assert.Equal(0, linuxMainVm.SelectedTabIndex);
+        linuxMainVm.NavigateToTabCommand.Execute(6);
+        Assert.Equal(6, linuxMainVm.SelectedTabIndex);
+
+        linuxMainVm.Shortcuts.Initialize();
+        linuxMainVm.Shortcuts.SetEnabled(true);
+        Assert.Null(await linuxMainVm.Shortcuts.CaptureNextTriggerAsync());
+        Assert.False(shortcutService.IsEnabled);
+
+        string fallbackProfileStorePath = Path.Combine(_tempDir, "non-linux-fallback-profiles.json");
+        await using ServiceProvider nonLinuxFallbackProvider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: true,
+            fallbackProfileStorePath: fallbackProfileStorePath,
+            isLinuxOverride: false);
+
+        var fallbackMainVm = nonLinuxFallbackProvider.GetRequiredService<MainViewModel>();
+        Assert.True(fallbackMainVm.ShowCustomKeybindsNav);
+        fallbackMainVm.NavigateToTabCommand.Execute(MainViewModel.CustomKeybindsTabIndex);
+        Assert.Equal(MainViewModel.CustomKeybindsTabIndex, fallbackMainVm.SelectedTabIndex);
     }
 
     [Fact]

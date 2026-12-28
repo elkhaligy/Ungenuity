@@ -111,7 +111,9 @@ internal static class PipeWireDumpParser
                     DeviceId: raw.DeviceId,
                     VendorId: vendorId,
                     ProductId: productId,
-                    IsDefault: isDefault));
+                    IsDefault: isDefault,
+                    VolumeScalar: raw.VolumeScalar,
+                    IsMuted: raw.IsMuted));
             }
 
             return new PipeWireGraphSnapshot(
@@ -374,6 +376,8 @@ internal static class PipeWireDumpParser
             return false;
         }
 
+        TryParseNodePropsParams(info, out float? volumeScalar, out bool? isMuted);
+
         node = new RawNodeRecord(
             Id: id,
             Name: name.Trim(),
@@ -383,8 +387,76 @@ internal static class PipeWireDumpParser
             AlsaCardName: TryGetString(props, "alsa.card_name"),
             DeviceId: TryGetNullableInt32(props, "device.id"),
             VendorId: TryGetUsbId(props, "device.vendor.id"),
-            ProductId: TryGetUsbId(props, "device.product.id"));
+            ProductId: TryGetUsbId(props, "device.product.id"),
+            VolumeScalar: volumeScalar,
+            IsMuted: isMuted);
         return true;
+    }
+
+    private static void TryParseNodePropsParams(
+        JsonElement info,
+        out float? volumeScalar,
+        out bool? isMuted)
+    {
+        volumeScalar = null;
+        isMuted = null;
+
+        if (!info.TryGetProperty("params", out JsonElement paramsObj) ||
+            paramsObj.ValueKind != JsonValueKind.Object ||
+            !paramsObj.TryGetProperty("Props", out JsonElement propsArray) ||
+            propsArray.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (JsonElement entry in propsArray.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            if (entry.TryGetProperty("mute", out JsonElement muteEl) &&
+                (muteEl.ValueKind == JsonValueKind.True || muteEl.ValueKind == JsonValueKind.False))
+            {
+                isMuted = muteEl.GetBoolean();
+            }
+
+            if (entry.TryGetProperty("channelVolumes", out JsonElement channelVolumesEl) &&
+                channelVolumesEl.ValueKind == JsonValueKind.Array)
+            {
+                double sum = 0.0;
+                int count = 0;
+                foreach (JsonElement ch in channelVolumesEl.EnumerateArray())
+                {
+                    if (ch.ValueKind == JsonValueKind.Number &&
+                        ch.TryGetDouble(out double rawCh) &&
+                        !double.IsNaN(rawCh) &&
+                        !double.IsInfinity(rawCh) &&
+                        rawCh >= 0.0)
+                    {
+                        sum += rawCh;
+                        count++;
+                    }
+                }
+
+                if (count > 0)
+                {
+                    float linear = (float)(sum / count);
+                    volumeScalar = Math.Clamp(MathF.Cbrt(linear), 0.0f, 1.0f);
+                }
+            }
+            else if (!volumeScalar.HasValue &&
+                     entry.TryGetProperty("volume", out JsonElement volumeEl) &&
+                     volumeEl.ValueKind == JsonValueKind.Number &&
+                     volumeEl.TryGetDouble(out double rawVol) &&
+                     !double.IsNaN(rawVol) &&
+                     !double.IsInfinity(rawVol) &&
+                     rawVol >= 0.0)
+            {
+                volumeScalar = Math.Clamp(MathF.Cbrt((float)rawVol), 0.0f, 1.0f);
+            }
+        }
     }
 
     private static string? TryGetString(JsonElement obj, string propertyName)
@@ -436,5 +508,7 @@ internal static class PipeWireDumpParser
         string? AlsaCardName,
         int? DeviceId,
         int? VendorId,
-        int? ProductId);
+        int? ProductId,
+        float? VolumeScalar,
+        bool? IsMuted);
 }

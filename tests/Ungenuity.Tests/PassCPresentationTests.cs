@@ -24,14 +24,14 @@ public sealed class PassCPresentationTests
         vm.NavigateToTabCommand.Execute("2");
         Assert.Equal(2, vm.SelectedTabIndex);
 
-        vm.NavigateToTabCommand.Execute(5);
-        Assert.Equal(5, vm.SelectedTabIndex);
+        vm.NavigateToTabCommand.Execute(6);
+        Assert.Equal(6, vm.SelectedTabIndex);
 
         vm.NavigateToTabCommand.Execute("99");
-        Assert.Equal(5, vm.SelectedTabIndex);
+        Assert.Equal(6, vm.SelectedTabIndex);
 
         vm.NavigateToTabCommand.Execute("-1");
-        Assert.Equal(5, vm.SelectedTabIndex);
+        Assert.Equal(6, vm.SelectedTabIndex);
     }
 
     [Fact]

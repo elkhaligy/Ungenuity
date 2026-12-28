@@ -18,7 +18,6 @@ using Ungenuity.Audio.Windows.Spatial;
 using Ungenuity.Audio.Linux.Diagnostics;
 using Ungenuity.Audio.Linux.Dsp;
 using Ungenuity.Audio.Linux.Endpoints;
-using Ungenuity.Audio.Linux.Input;
 using Ungenuity.Audio.Linux.Process;
 using Ungenuity.Audio.Linux.Spatial;
 #endif
@@ -75,7 +74,7 @@ public static class AvaloniaCompositionRoot
 #else
         if (!forceFallbackPlatform && effectiveIsLinux)
         {
-            RegisterLinuxLiveServices(services, resolvedTopLevelProvider);
+            RegisterLinuxLiveServices(services);
         }
         else
         {
@@ -156,6 +155,7 @@ public static class AvaloniaCompositionRoot
             shortcutAudioCueService: sp.GetRequiredService<IShortcutAudioCueService>())
         {
             MicrophoneTabIndex = 2,
+            ShowCustomKeybindsNav = !effectiveIsLinux,
         });
         services.AddSingleton(sp => new MainWindow(sp.GetRequiredService<MainViewModel>()));
 
@@ -209,9 +209,7 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton<IShortcutAudioCueService>(sp => sp.GetRequiredService<WindowsShortcutAudioCueService>());
     }
 #else
-    private static void RegisterLinuxLiveServices(
-        IServiceCollection services,
-        Func<TopLevel?> topLevelProvider)
+    private static void RegisterLinuxLiveServices(IServiceCollection services)
     {
         services.AddSingleton<IHeadsetDriver, DisconnectedHeadsetDriver>();
         services.AddSingleton<IHeadsetDriverDiscovery>(sp =>
@@ -231,11 +229,8 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton(sp => new LinuxAudioBackendToolsService(sp.GetRequiredService<PipeWireDspConfigWriter>()));
         services.AddSingleton<IAudioBackendToolsService>(sp => sp.GetRequiredService<LinuxAudioBackendToolsService>());
 
-        services.AddSingleton(_ => new LinuxPortalGlobalShortcutService(
-            localTriggerCapture: ct => AvaloniaWindowTriggerCapture.CaptureNextKeyboardTriggerAsync(topLevelProvider, ct)));
-        services.AddSingleton<IGlobalShortcutService>(sp => sp.GetRequiredService<LinuxPortalGlobalShortcutService>());
-        services.AddSingleton(sp => new LinuxShortcutAudioCueService(sp.GetRequiredService<ILinuxProcessRunner>()));
-        services.AddSingleton<IShortcutAudioCueService>(sp => sp.GetRequiredService<LinuxShortcutAudioCueService>());
+        services.AddSingleton<IGlobalShortcutService, NoOpGlobalShortcutService>();
+        services.AddSingleton<IShortcutAudioCueService>(NoOpShortcutAudioCueService.Instance);
     }
 #endif
 

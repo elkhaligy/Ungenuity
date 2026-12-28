@@ -564,6 +564,204 @@ public sealed class PipeWireEndpointServiceTests
         service.Dispose();
     }
 
+    [Fact]
+    public async Task ParseAndQuery_ExtractsChannelVolumesScalarVolumeAndMuteFromPwDump_WithoutWpctlGetVolume()
+    {
+        const string dumpWithPropsJson = """
+            [
+              {
+                "id": 29,
+                "type": "PipeWire:Interface:Metadata",
+                "props": { "metadata.name": "default" },
+                "metadata": [
+                  { "subject": 0, "key": "default.audio.sink", "value": { "name": "alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo" } },
+                  { "subject": 0, "key": "default.audio.source", "value": { "name": "alsa_input.usb-HP_HyperX_Cloud_III-00.mono-fallback" } }
+                ]
+              },
+              {
+                "id": 40,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                  "props": {
+                    "device.description": "HyperX Cloud III",
+                    "device.vendor.id": "0x03f0",
+                    "device.product.id": "0x089d"
+                  }
+                }
+              },
+              {
+                "id": 51,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                  "props": {
+                    "media.class": "Audio/Sink",
+                    "node.name": "alsa_output.usb-HP_HyperX_Cloud_III-00.analog-stereo",
+                    "node.description": "Headset Output",
+                    "device.id": 40
+                  },
+                  "params": {
+                    "Props": [
+                      { "mute": false, "channelVolumes": [0.125, 0.125] }
+                    ]
+                  }
+                }
+              },
+              {
+                "id": 52,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                  "props": {
+                    "media.class": "Audio/Source",
+                    "node.name": "alsa_input.usb-HP_HyperX_Cloud_III-00.mono-fallback",
+                    "node.description": "Headset Mic",
+                    "device.id": 40
+                  },
+                  "params": {
+                    "Props": [
+                      { "mute": true, "volume": 0.512 }
+                    ]
+                  }
+                }
+              }
+            ]
+            """;
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, args) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    return new LinuxProcessResult(0, dumpWithPropsJson, string.Empty);
+                }
+
+                return new LinuxProcessResult(1, string.Empty, $"unexpected {exe} {string.Join(' ', args)}");
+            },
+        };
+
+        using var service = new PipeWireEndpointService(runner, HeadsetAudioTarget.Cloud3Wired, enableMonitoring: false);
+
+        AudioEndpointInfo? playback = await service.FindHeadsetPlaybackEndpointAsync();
+        AudioEndpointInfo? capture = await service.FindHeadsetCaptureEndpointAsync();
+        Assert.NotNull(playback);
+        Assert.NotNull(capture);
+
+        float pbVol = await service.GetMasterVolumeAsync(playback.Id);
+        bool pbMute = await service.GetMuteAsync(playback.Id);
+        float capVol = await service.GetMasterVolumeAsync(capture.Id);
+        bool? capMute = await service.GetCaptureMuteAsync();
+
+        // cbrt(0.125) == 0.50, cbrt(0.512) == 0.80
+        Assert.Equal(0.5f, pbVol, precision: 3);
+        Assert.False(pbMute);
+        Assert.Equal(0.8f, capVol, precision: 3);
+        Assert.True(capMute);
+
+        Assert.DoesNotContain(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
+            c.Arguments.Count > 0 &&
+            c.Arguments[0] == "get-volume");
+    }
+
+    [Fact]
+    public async Task QueryGraphAsync_SingleFlight_SharesInFlightPwDumpAcrossConcurrentCallers()
+    {
+        int pwDumpCount = 0;
+        var gate = new TaskCompletionSource<LinuxProcessResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            AsyncCommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref pwDumpCount);
+                    return gate.Task;
+                }
+
+                return Task.FromResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+            },
+        };
+
+        using var service = new PipeWireEndpointService(runner, HeadsetAudioTarget.Cloud3Wired, enableMonitoring: false);
+
+        Task<AudioEndpointInfo?> t1 = service.FindHeadsetPlaybackEndpointAsync();
+        Task<AudioEndpointInfo?> t2 = service.FindHeadsetCaptureEndpointAsync();
+        Task<IReadOnlyList<AudioEndpointInfo>> t3 = service.GetPlaybackEndpointsAsync();
+
+        await Task.Delay(30);
+        Assert.Equal(1, Volatile.Read(ref pwDumpCount));
+
+        gate.SetResult(new LinuxProcessResult(0, SamplePwDumpJson, string.Empty));
+        await Task.WhenAll(t1, t2, t3);
+
+        Assert.NotNull(await t1);
+        Assert.NotNull(await t2);
+        Assert.Equal(3, (await t3).Count);
+        Assert.Equal(1, Volatile.Read(ref pwDumpCount));
+    }
+
+    [Fact]
+    public async Task SetCaptureMuteAsync_CoalescesRapidTogglesToLatestWins_AndSkipsRedundantPwDump()
+    {
+        int wpctlMuteCalls = 0;
+        int pwDumpCalls = 0;
+        var firstWpctlEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstWpctl = new TaskCompletionSource<LinuxProcessResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sentMuteValues = new List<string>();
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            AsyncCommandHandler = (exe, args) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref pwDumpCalls);
+                    return Task.FromResult(new LinuxProcessResult(0, SamplePwDumpJson, string.Empty));
+                }
+
+                if (exe.EndsWith("wpctl", StringComparison.Ordinal) && args.Count == 3 && args[0] == "set-mute")
+                {
+                    int callNum = Interlocked.Increment(ref wpctlMuteCalls);
+                    lock (sentMuteValues)
+                    {
+                        sentMuteValues.Add(args[2]);
+                    }
+
+                    if (callNum == 1)
+                    {
+                        firstWpctlEntered.TrySetResult();
+                        return releaseFirstWpctl.Task;
+                    }
+
+                    return Task.FromResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+                }
+
+                return Task.FromResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+            },
+        };
+
+        using var service = new PipeWireEndpointService(runner, HeadsetAudioTarget.Cloud3Wired, enableMonitoring: false);
+        Assert.NotNull(await service.FindHeadsetCaptureEndpointAsync());
+        int pwDumpAfterResolve = Volatile.Read(ref pwDumpCalls);
+
+        // Fire 5 rapid mute toggles while the first wpctl set-mute is in flight.
+        Task m1 = service.SetCaptureMuteAsync(true);
+        await firstWpctlEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Task m2 = service.SetCaptureMuteAsync(false);
+        Task m3 = service.SetCaptureMuteAsync(true);
+        Task m4 = service.SetCaptureMuteAsync(false);
+        Task m5 = service.SetCaptureMuteAsync(false);
+
+        releaseFirstWpctl.SetResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+        await Task.WhenAll(m1, m2, m3, m4, m5);
+
+        Assert.Equal(pwDumpAfterResolve, Volatile.Read(ref pwDumpCalls));
+        Assert.Equal(2, Volatile.Read(ref wpctlMuteCalls));
+        Assert.Equal(["1", "0"], sentMuteValues);
+    }
+
     private sealed class ChunkedMemoryStream : Stream
     {
         private readonly Channel<byte[]> _channel = Channel.CreateUnbounded<byte[]>();

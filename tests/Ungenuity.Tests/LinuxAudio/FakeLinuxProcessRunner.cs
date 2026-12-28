@@ -95,11 +95,13 @@ internal sealed class FakeLinuxProcessRunner : ILinuxProcessRunner
 
     public Func<string, IReadOnlyList<string>, LinuxProcessResult>? CommandHandler { get; set; }
 
+    public Func<string, IReadOnlyList<string>, Task<LinuxProcessResult>>? AsyncCommandHandler { get; set; }
+
     public Func<string, IReadOnlyList<string>, FakeManagedLinuxProcess>? ManagedProcessFactory { get; set; }
 
     public Func<string, string?>? ExecutableResolver { get; set; }
 
-    public Task<LinuxProcessResult> RunAsync(
+    public async Task<LinuxProcessResult> RunAsync(
         string fileName,
         IReadOnlyList<string> arguments,
         TimeSpan? timeout = null,
@@ -111,12 +113,17 @@ internal sealed class FakeLinuxProcessRunner : ILinuxProcessRunner
             ExecutedCommands.Add(new RecordedCommand(fileName, [.. arguments]));
         }
 
-        if (CommandHandler is null)
+        if (AsyncCommandHandler is not null)
         {
-            return Task.FromResult(new LinuxProcessResult(0, string.Empty, string.Empty));
+            return await AsyncCommandHandler(fileName, arguments).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return Task.FromResult(CommandHandler(fileName, arguments));
+        if (CommandHandler is null)
+        {
+            return new LinuxProcessResult(0, string.Empty, string.Empty);
+        }
+
+        return CommandHandler(fileName, arguments);
     }
 
     public IManagedLinuxProcess StartManaged(

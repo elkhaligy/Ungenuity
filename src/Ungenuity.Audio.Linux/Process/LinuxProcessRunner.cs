@@ -235,6 +235,7 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
         private readonly System.Diagnostics.Process _process;
         private readonly bool _hasRedirectedStdout;
         private readonly bool _hasRedirectedStdin;
+        private bool _killedImmediately;
         private bool _disposed;
 
         public ManagedLinuxProcess(
@@ -359,7 +360,10 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
 
                 try
                 {
-                    TerminateCoreLocked(DefaultGracefulShutdownTimeout);
+                    if (!_killedImmediately)
+                    {
+                        TerminateCoreLocked(DefaultGracefulShutdownTimeout);
+                    }
                 }
                 finally
                 {
@@ -375,6 +379,14 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
             {
                 if (!_process.HasExited)
                 {
+                    if (grace <= TimeSpan.Zero)
+                    {
+                        _killedImmediately = true;
+                        _process.Kill(entireProcessTree: true);
+                        _ = _process.WaitForExit(0);
+                        return;
+                    }
+
                     if (OperatingSystem.IsLinux() || OperatingSystem.IsFreeBSD() || OperatingSystem.IsMacOS())
                     {
                         try
@@ -386,10 +398,7 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
                             // Fall through to forced kill if SIGTERM fails.
                         }
 
-                        if (grace > TimeSpan.Zero)
-                        {
-                            _ = _process.WaitForExit((int)Math.Min(grace.TotalMilliseconds, int.MaxValue));
-                        }
+                        _ = _process.WaitForExit((int)Math.Min(grace.TotalMilliseconds, int.MaxValue));
                     }
 
                     if (!_process.HasExited)

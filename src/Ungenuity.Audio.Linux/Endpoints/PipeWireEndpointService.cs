@@ -14,7 +14,6 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
     public const string PwDumpExecutable = "pw-dump";
     public const string WpctlExecutable = "wpctl";
     public const string PwCatExecutable = "pw-cat";
-
     private const float VolumeChangeEpsilon = 0.001f;
     private const long PeakStaleTimeoutMs = 300;
     private const int MaxMonitorFrameChars = 4 * 1024 * 1024;
@@ -24,31 +23,22 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
     private readonly bool _enableMonitoring;
     private readonly TimeSpan _monitorDebounceDelay;
     private readonly ConcurrentDictionary<string, int> _nodeIdsByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (float? Volume, bool? Muted)> _nodePropsByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, byte> _knownRelevantObjectIds = new();
-    private readonly Lock _monitorGate = new();
-    private readonly Lock _micMeterGate = new();
-    private readonly Lock _stateGate = new();
+    private readonly ConcurrentDictionary<string, MuteWriteCoalescer> _muteCoalescers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly Lock _monitorGate = new(), _monitorRefreshGate = new(), _graphQueryGate = new(), _micMeterGate = new(), _stateGate = new();
 
+    private Task<PipeWireGraphSnapshot>? _inFlightGraphQueryTask;
+    private bool _monitorRefreshRunning, _monitorRefreshDirty, _monitorStartAttempted;
     private HeadsetAudioTarget _audioTarget;
-    private string? _resolvedPlaybackNodeName;
-    private string? _resolvedCaptureNodeName;
-    private string? _lastHardwareTopologySignature;
-    private (float Volume, bool Muted)? _lastPlaybackState;
-    private (float Volume, bool Muted)? _lastCaptureState;
-
-    private IManagedLinuxProcess? _monitorProcess;
-    private CancellationTokenSource? _monitorCts;
-    private Task? _monitorTask;
-    private bool _monitorStartAttempted;
-
-    private IManagedLinuxProcess? _micMeterProcess;
-    private CancellationTokenSource? _micMeterCts;
-    private Task? _micMeterTask;
-    private string? _meteredCaptureNodeName;
+    private string? _resolvedPlaybackNodeName, _resolvedCaptureNodeName, _lastHardwareTopologySignature, _meteredCaptureNodeName;
+    private (float Volume, bool Muted)? _lastPlaybackState, _lastCaptureState;
+    private IManagedLinuxProcess? _monitorProcess, _micMeterProcess;
+    private CancellationTokenSource? _monitorCts, _micMeterCts;
     private volatile bool _micMeteringRequested;
-    private int _micPeakBits;
+    private int _micPeakBits, _disposedFlag;
     private long _lastMicFrameTicks;
-    private int _disposedFlag;
 
     public PipeWireEndpointService(
         ILinuxProcessRunner? processRunner = null,
@@ -64,1003 +54,489 @@ public sealed class PipeWireEndpointService : IAudioEndpointService
 
     public event EventHandler<AudioVolumeChangedEventArgs>? EndpointVolumeChanged;
     public event EventHandler? EndpointsChanged;
-
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
     public void SetAudioTarget(HeadsetAudioTarget audioTarget)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(audioTarget);
-
         lock (_stateGate)
         {
             _audioTarget = audioTarget;
-            _resolvedPlaybackNodeName = null;
-            _resolvedCaptureNodeName = null;
-            _lastPlaybackState = null;
-            _lastCaptureState = null;
+            _resolvedPlaybackNodeName = _resolvedCaptureNodeName = null;
+            _lastPlaybackState = _lastCaptureState = null;
         }
     }
 
-    public async Task<IReadOnlyList<AudioEndpointInfo>> GetPlaybackEndpointsAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-        return snapshot.Nodes
-            .Where(static n => n.IsAudioSink && !n.IsUngenuityVirtualNode)
-            .Select(static n => n.ToAudioEndpointInfo())
-            .ToArray();
-    }
+    public Task<IReadOnlyList<AudioEndpointInfo>> GetPlaybackEndpointsAsync(CancellationToken cancellationToken = default) => GetEndpointsAsync(false, cancellationToken);
+    public Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken cancellationToken = default) => GetEndpointsAsync(true, cancellationToken);
+    public Task<AudioEndpointInfo?> FindHeadsetPlaybackEndpointAsync(CancellationToken cancellationToken = default) => FindHeadsetEndpointAsync(false, cancellationToken);
+    public Task<AudioEndpointInfo?> FindHeadsetCaptureEndpointAsync(CancellationToken cancellationToken = default) => FindHeadsetEndpointAsync(true, cancellationToken);
 
-    public async Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-        return snapshot.Nodes
-            .Where(static n => n.IsAudioSource && !n.IsUngenuityVirtualNode)
-            .Select(static n => n.ToAudioEndpointInfo())
-            .ToArray();
-    }
+    public async Task<float> GetMasterVolumeAsync(string endpointId, CancellationToken cancellationToken = default) =>
+        (await ReadEndpointStateAsync(endpointId, needVolume: true, cancellationToken).ConfigureAwait(false)).Volume;
 
-    public async Task<AudioEndpointInfo?> FindHeadsetPlaybackEndpointAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-
-        HeadsetAudioTarget target;
-        lock (_stateGate)
-        {
-            target = _audioTarget;
-        }
-
-        PipeWireNodeInfo? match = PipeWireHeadsetMatcher.FindBestMatch(snapshot.Nodes, target, isCapture: false);
-        lock (_stateGate)
-        {
-            if (!string.Equals(_resolvedPlaybackNodeName, match?.Name, StringComparison.OrdinalIgnoreCase))
-            {
-                _lastPlaybackState = null;
-            }
-
-            _resolvedPlaybackNodeName = match?.Name;
-        }
-
-        return match?.ToAudioEndpointInfo();
-    }
-
-    public async Task<AudioEndpointInfo?> FindHeadsetCaptureEndpointAsync(CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-
-        HeadsetAudioTarget target;
-        lock (_stateGate)
-        {
-            target = _audioTarget;
-        }
-
-        PipeWireNodeInfo? match = PipeWireHeadsetMatcher.FindBestMatch(snapshot.Nodes, target, isCapture: true);
-        string? previousCaptureNode;
-        lock (_stateGate)
-        {
-            previousCaptureNode = _resolvedCaptureNodeName;
-            if (!string.Equals(_resolvedCaptureNodeName, match?.Name, StringComparison.OrdinalIgnoreCase))
-            {
-                _lastCaptureState = null;
-            }
-
-            _resolvedCaptureNodeName = match?.Name;
-        }
-
-        if (_micMeteringRequested &&
-            !string.Equals(previousCaptureNode, match?.Name, StringComparison.OrdinalIgnoreCase))
-        {
-            RestartMicMeterProcessIfRequested();
-        }
-
-        return match?.ToAudioEndpointInfo();
-    }
-
-    public async Task<float> GetMasterVolumeAsync(string endpointId, CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
-
-        (float volume, bool muted) = await QueryWpctlVolumeAsync(endpointId, cancellationToken).ConfigureAwait(false);
-        UpdateTrackedEndpointState(endpointId, volume, muted);
-        return volume;
-    }
+    public async Task<bool> GetMuteAsync(string endpointId, CancellationToken cancellationToken = default) =>
+        (await ReadEndpointStateAsync(endpointId, needVolume: false, cancellationToken).ConfigureAwait(false)).Muted;
 
     public async Task SetMasterVolumeAsync(string endpointId, float volumeScalar, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
-
+        string trimmed = endpointId.Trim();
         float clamped = Math.Clamp(volumeScalar, 0.0f, 1.0f);
-        int nodeId = await ResolveWpctlNodeIdAsync(endpointId, cancellationToken).ConfigureAwait(false);
-        string valueArg = clamped.ToString("0.000", CultureInfo.InvariantCulture);
-
-        await RunWpctlCommandAsync(
-            ["set-volume", nodeId.ToString(CultureInfo.InvariantCulture), valueArg],
-            $"setting volume for '{endpointId}'",
-            cancellationToken).ConfigureAwait(false);
-
-        UpdateTrackedEndpointVolume(endpointId, clamped);
-    }
-
-    public async Task<bool> GetMuteAsync(string endpointId, CancellationToken cancellationToken = default)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
-
-        (float volume, bool muted) = await QueryWpctlVolumeAsync(endpointId, cancellationToken).ConfigureAwait(false);
-        UpdateTrackedEndpointState(endpointId, volume, muted);
-        return muted;
+        int nodeId = await ResolveWpctlNodeIdAsync(trimmed, cancellationToken).ConfigureAwait(false);
+        await RunProcessAsync(WpctlExecutable, ["set-volume", nodeId.ToString(CultureInfo.InvariantCulture), clamped.ToString("0.000", CultureInfo.InvariantCulture)], $"setting volume for '{trimmed}'", cancellationToken).ConfigureAwait(false);
+        UpdateCachedNodeProps(trimmed, clamped, null);
+        UpdateTrackedState(trimmed, clamped, null);
     }
 
     public async Task SetMuteAsync(string endpointId, bool muted, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
+        string trimmed = endpointId.Trim();
+        UpdateCachedNodeProps(trimmed, null, muted);
+        UpdateTrackedState(trimmed, null, muted);
 
-        int nodeId = await ResolveWpctlNodeIdAsync(endpointId, cancellationToken).ConfigureAwait(false);
-        await RunWpctlCommandAsync(
-            ["set-mute", nodeId.ToString(CultureInfo.InvariantCulture), muted ? "1" : "0"],
-            $"setting mute for '{endpointId}'",
-            cancellationToken).ConfigureAwait(false);
-
-        UpdateTrackedEndpointMute(endpointId, muted);
+        MuteWriteCoalescer c = _muteCoalescers.GetOrAdd(trimmed, static _ => new MuteWriteCoalescer());
+        Task flushTask;
+        lock (c.Gate)
+        {
+            c.DesiredMute = muted; c.HasPending = true;
+            if (c.FlushTask is null || c.FlushTask.IsCompleted) { c.IsInFlight = true; c.FlushTask = FlushMuteWritesAsync(trimmed, c); }
+            flushTask = c.FlushTask;
+        }
+        await flushTask.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool?> GetCaptureMuteAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        AudioEndpointInfo? endpoint = await FindHeadsetCaptureEndpointAsync(cancellationToken).ConfigureAwait(false);
-        if (endpoint is null)
-        {
-            return null;
-        }
-
-        return await GetMuteAsync(endpoint.Id, cancellationToken).ConfigureAwait(false);
+        return await ResolveCaptureEndpointIdAsync(cancellationToken).ConfigureAwait(false) is { } id
+            ? await GetMuteAsync(id, cancellationToken).ConfigureAwait(false) : null;
     }
 
     public async Task SetCaptureMuteAsync(bool muted, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        AudioEndpointInfo? endpoint = await FindHeadsetCaptureEndpointAsync(cancellationToken).ConfigureAwait(false);
-        if (endpoint is null)
-        {
-            return;
-        }
-
-        await SetMuteAsync(endpoint.Id, muted, cancellationToken).ConfigureAwait(false);
+        if (await ResolveCaptureEndpointIdAsync(cancellationToken).ConfigureAwait(false) is { } id)
+            await SetMuteAsync(id, muted, cancellationToken).ConfigureAwait(false);
     }
 
     public float GetPeakLevel(string endpointId)
     {
-        if (IsDisposed || string.IsNullOrWhiteSpace(endpointId))
-        {
-            return 0.0f;
-        }
-
-        string? activeNode;
-        lock (_micMeterGate)
-        {
-            activeNode = _meteredCaptureNodeName;
-        }
-
-        return activeNode is not null && string.Equals(activeNode, endpointId, StringComparison.OrdinalIgnoreCase)
-            ? GetHeadsetMicPeakLevel()
-            : 0.0f;
+        if (IsDisposed || string.IsNullOrWhiteSpace(endpointId)) return 0.0f;
+        string? active;
+        lock (_micMeterGate) active = _meteredCaptureNodeName;
+        return active is not null && string.Equals(active, endpointId, StringComparison.OrdinalIgnoreCase) ? GetHeadsetMicPeakLevel() : 0.0f;
     }
 
     public float GetHeadsetMicPeakLevel()
     {
-        if (IsDisposed || !_micMeteringRequested)
-        {
-            return 0.0f;
-        }
-
-        long lastTicks = Volatile.Read(ref _lastMicFrameTicks);
-        if (lastTicks == 0 || Environment.TickCount64 - lastTicks > PeakStaleTimeoutMs)
-        {
-            return 0.0f;
-        }
-
+        if (IsDisposed || !_micMeteringRequested) return 0.0f;
+        long last = Volatile.Read(ref _lastMicFrameTicks);
+        if (last == 0 || Environment.TickCount64 - last > PeakStaleTimeoutMs) return 0.0f;
         float peak = BitConverter.Int32BitsToSingle(Volatile.Read(ref _micPeakBits));
         return float.IsNaN(peak) || float.IsInfinity(peak) ? 0.0f : Math.Clamp(peak, 0.0f, 1.0f);
     }
 
-    public void StartMicMetering()
-    {
-        if (IsDisposed)
-        {
-            return;
-        }
-
-        _micMeteringRequested = true;
-        RestartMicMeterProcessIfRequested();
-    }
+    public void StartMicMetering() { if (!IsDisposed) { _micMeteringRequested = true; RestartMicMeterProcessIfRequested(); } }
 
     public void StopMicMetering()
     {
         _micMeteringRequested = false;
         Volatile.Write(ref _micPeakBits, 0);
         Volatile.Write(ref _lastMicFrameTicks, 0);
-        StopMicMeterProcess();
+        StopManagedField(_micMeterGate, ref _micMeterProcess, ref _micMeterCts, clearMeteredNode: true);
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
-        {
-            return;
-        }
-
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
+        try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
         StopMicMetering();
-        StopMonitor();
+        StopManagedField(_monitorGate, ref _monitorProcess, ref _monitorCts, clearMeteredNode: false);
     }
 
     internal async Task<int?> TryResolveNodeIdAsync(string nodeName, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(nodeName))
-        {
-            return null;
-        }
-
-        if (_nodeIdsByName.TryGetValue(nodeName, out int cachedId))
-        {
-            return cachedId;
-        }
-
-        try
-        {
-            await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (AudioBackendException)
-        {
-            return null;
-        }
-
-        return _nodeIdsByName.TryGetValue(nodeName, out int refreshedId) ? refreshedId : null;
+        if (string.IsNullOrWhiteSpace(nodeName)) return null;
+        if (_nodeIdsByName.TryGetValue(nodeName, out int cached)) return cached;
+        try { await QueryGraphAsync(cancellationToken).ConfigureAwait(false); } catch (AudioBackendException) { return null; }
+        return _nodeIdsByName.TryGetValue(nodeName, out int refreshed) ? refreshed : null;
     }
 
     internal static float ComputeFloat32Peak(ReadOnlySpan<byte> buffer)
     {
         float peak = 0.0f;
-        int sampleCount = buffer.Length / sizeof(float);
-        for (int i = 0; i < sampleCount; i++)
+        for (int i = 0; i < buffer.Length / sizeof(float); i++)
         {
-            float sample = BinaryPrimitives.ReadSingleLittleEndian(buffer.Slice(i * sizeof(float), sizeof(float)));
-            if (float.IsNaN(sample) || float.IsInfinity(sample))
-            {
-                continue;
-            }
-
-            float abs = MathF.Abs(sample);
-            if (abs > peak)
-            {
-                peak = abs;
-            }
+            float s = BinaryPrimitives.ReadSingleLittleEndian(buffer.Slice(i * sizeof(float), sizeof(float)));
+            if (!float.IsNaN(s) && !float.IsInfinity(s) && MathF.Abs(s) > peak) peak = MathF.Abs(s);
         }
-
         return Math.Clamp(peak, 0.0f, 1.0f);
     }
 
-    private async Task<PipeWireGraphSnapshot> QueryGraphAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<AudioEndpointInfo>> GetEndpointsAsync(bool isCapture, CancellationToken ct)
     {
-        string pwDumpExe = _processRunner.FindExecutable(PwDumpExecutable) ?? PwDumpExecutable;
-        LinuxProcessResult result;
-        try
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(ct).ConfigureAwait(false);
+        return snapshot.Nodes.Where(n => !n.IsUngenuityVirtualNode && (isCapture ? n.IsAudioSource : n.IsAudioSink)).Select(static n => n.ToAudioEndpointInfo()).ToArray();
+    }
+
+    private async Task<AudioEndpointInfo?> FindHeadsetEndpointAsync(bool isCapture, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(ct).ConfigureAwait(false);
+        HeadsetAudioTarget target;
+        lock (_stateGate) target = _audioTarget;
+        PipeWireNodeInfo? match = PipeWireHeadsetMatcher.FindBestMatch(snapshot.Nodes, target, isCapture);
+
+        string? prevCapture = null;
+        lock (_stateGate)
         {
-            result = await _processRunner.RunAsync(pwDumpExe, [], timeout: null, cancellationToken).ConfigureAwait(false);
+            if (isCapture)
+            {
+                prevCapture = _resolvedCaptureNodeName;
+                if (!string.Equals(prevCapture, match?.Name, StringComparison.OrdinalIgnoreCase)) _lastCaptureState = null;
+                _resolvedCaptureNodeName = match?.Name;
+            }
+            else
+            {
+                if (!string.Equals(_resolvedPlaybackNodeName, match?.Name, StringComparison.OrdinalIgnoreCase)) _lastPlaybackState = null;
+                _resolvedPlaybackNodeName = match?.Name;
+            }
         }
-        catch (OperationCanceledException)
+        if (isCapture && _micMeteringRequested && !string.Equals(prevCapture, match?.Name, StringComparison.OrdinalIgnoreCase))
+            RestartMicMeterProcessIfRequested();
+        return match?.ToAudioEndpointInfo();
+    }
+
+    private async Task<(float Volume, bool Muted)> ReadEndpointStateAsync(string endpointId, bool needVolume, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointId);
+        string trimmed = endpointId.Trim();
+        if (_nodeIdsByName.IsEmpty && !IsNumericNodeId(trimmed)) await QueryGraphAsync(ct).ConfigureAwait(false);
+
+        if (_nodePropsByName.TryGetValue(trimmed, out (float? Volume, bool? Muted) props) && (needVolume ? props.Volume.HasValue : props.Muted.HasValue))
         {
-            throw;
-        }
-        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException)
-        {
-            throw new AudioBackendException($"Failed to execute '{pwDumpExe}': {ex.Message}", ex);
+            UpdateTrackedState(trimmed, props.Volume, props.Muted);
+            return (props.Volume ?? 1.0f, props.Muted ?? false);
         }
 
-        if (result.ExitCode != 0)
+        (float volume, bool muted) = await QueryWpctlVolumeAsync(trimmed, ct).ConfigureAwait(false);
+        UpdateTrackedState(trimmed, volume, muted);
+        return (volume, muted);
+    }
+
+    private async Task<string?> ResolveCaptureEndpointIdAsync(CancellationToken ct)
+    {
+        string? cached;
+        lock (_stateGate) cached = _resolvedCaptureNodeName;
+        return !string.IsNullOrWhiteSpace(cached) && _nodeIdsByName.ContainsKey(cached)
+            ? cached
+            : (await FindHeadsetEndpointAsync(true, ct).ConfigureAwait(false))?.Id;
+    }
+
+    private async Task<PipeWireGraphSnapshot> QueryGraphAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        TaskCompletionSource<PipeWireGraphSnapshot>? owner = null;
+        Task<PipeWireGraphSnapshot> shared;
+        lock (_graphQueryGate)
         {
-            string details = FormatProcessErrorDetails(result);
-            throw new AudioBackendException(
-                string.IsNullOrWhiteSpace(details)
-                    ? $"pw-dump exited with code {result.ExitCode}."
-                    : $"pw-dump exited with code {result.ExitCode}: {details}",
-                errorCode: result.ExitCode);
+            if (_inFlightGraphQueryTask is not null) shared = _inFlightGraphQueryTask;
+            else { owner = new(TaskCreationOptions.RunContinuationsAsynchronously); shared = _inFlightGraphQueryTask = owner.Task; }
         }
 
-        PipeWireGraphSnapshot snapshot = PipeWireDumpParser.Parse(result.StandardOutput);
-        UpdateNodeCache(snapshot);
-        EnsureMonitorStarted();
-        return snapshot;
+        if (owner is not null)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    LinuxProcessResult result = await RunProcessAsync(PwDumpExecutable, [], "running pw-dump", _disposeCts.Token).ConfigureAwait(false);
+                    PipeWireGraphSnapshot snapshot = PipeWireDumpParser.Parse(result.StandardOutput);
+                    UpdateNodeCache(snapshot);
+                    EnsureMonitorStarted();
+                    owner.TrySetResult(snapshot);
+                }
+                catch (Exception ex) { owner.TrySetException(ex); }
+                finally { lock (_graphQueryGate) if (ReferenceEquals(_inFlightGraphQueryTask, owner.Task)) _inFlightGraphQueryTask = null; }
+            });
+        }
+        return await shared.WaitAsync(ct).ConfigureAwait(false);
     }
 
     private void UpdateNodeCache(PipeWireGraphSnapshot snapshot)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenObjectIds = new HashSet<int>();
-        foreach (PipeWireDeviceInfo device in snapshot.Devices)
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenIds = new HashSet<int>();
+        foreach (PipeWireDeviceInfo d in snapshot.Devices) { _knownRelevantObjectIds[d.Id] = 0; seenIds.Add(d.Id); }
+        foreach (PipeWireNodeInfo n in snapshot.Nodes)
         {
-            _knownRelevantObjectIds[device.Id] = 0;
-            seenObjectIds.Add(device.Id);
+            _nodeIdsByName[n.Name] = n.Id;
+            seenNames.Add(n.Name);
+            bool inFlight = IsMuteWriteInFlight(n.Name);
+            _nodePropsByName.AddOrUpdate(n.Name, _ => (n.VolumeScalar, n.IsMuted), (_, ex) => (n.VolumeScalar ?? ex.Volume, inFlight ? ex.Muted : (n.IsMuted ?? ex.Muted)));
+            if (!n.IsUngenuityVirtualNode && (n.IsAudioSink || n.IsAudioSource)) { _knownRelevantObjectIds[n.Id] = 0; seenIds.Add(n.Id); }
         }
-
-        foreach (PipeWireNodeInfo node in snapshot.Nodes)
-        {
-            _nodeIdsByName[node.Name] = node.Id;
-            seen.Add(node.Name);
-
-            if (!node.IsUngenuityVirtualNode && (node.IsAudioSink || node.IsAudioSource))
-            {
-                _knownRelevantObjectIds[node.Id] = 0;
-                seenObjectIds.Add(node.Id);
-            }
-        }
-
         foreach (string key in _nodeIdsByName.Keys)
-        {
-            if (!seen.Contains(key))
-            {
-                _nodeIdsByName.TryRemove(key, out _);
-            }
-        }
+            if (!seenNames.Contains(key)) { _nodeIdsByName.TryRemove(key, out _); _nodePropsByName.TryRemove(key, out _); }
+        foreach (int id in _knownRelevantObjectIds.Keys) if (!seenIds.Contains(id)) _knownRelevantObjectIds.TryRemove(id, out _);
+        lock (_stateGate) _lastHardwareTopologySignature ??= BuildHardwareTopologySignature(snapshot);
+    }
 
-        foreach (int objectId in _knownRelevantObjectIds.Keys)
+    private async Task FlushMuteWritesAsync(string endpointKey, MuteWriteCoalescer c)
+    {
+        while (true)
         {
-            if (!seenObjectIds.Contains(objectId))
+            bool target;
+            lock (c.Gate)
             {
-                _knownRelevantObjectIds.TryRemove(objectId, out _);
+                if (!c.HasPending || IsDisposed) { c.IsInFlight = false; c.FlushTask = null; return; }
+                target = c.DesiredMute; c.HasPending = false; c.IsInFlight = true;
             }
-        }
-
-        lock (_stateGate)
-        {
-            _lastHardwareTopologySignature ??= BuildHardwareTopologySignature(snapshot);
+            try
+            {
+                int id = await ResolveWpctlNodeIdAsync(endpointKey, _disposeCts.Token).ConfigureAwait(false);
+                try { await RunProcessAsync(WpctlExecutable, ["set-mute", id.ToString(CultureInfo.InvariantCulture), target ? "1" : "0"], $"setting mute for '{endpointKey}'", _disposeCts.Token).ConfigureAwait(false); }
+                catch (AudioBackendException) when (!IsNumericNodeId(endpointKey))
+                {
+                    await QueryGraphAsync(_disposeCts.Token).ConfigureAwait(false);
+                    if (_nodeIdsByName.TryGetValue(endpointKey, out int newId) && newId != id)
+                        await RunProcessAsync(WpctlExecutable, ["set-mute", newId.ToString(CultureInfo.InvariantCulture), target ? "1" : "0"], $"setting mute for '{endpointKey}'", _disposeCts.Token).ConfigureAwait(false);
+                    else throw;
+                }
+            }
+            catch
+            {
+                lock (c.Gate) { if (!c.HasPending || IsDisposed) { c.IsInFlight = false; c.FlushTask = null; throw; } }
+            }
         }
     }
 
-    private async Task<int> ResolveWpctlNodeIdAsync(string endpointId, CancellationToken cancellationToken)
+    private bool IsMuteWriteInFlight(string key) => _muteCoalescers.TryGetValue(key, out MuteWriteCoalescer? c) && c.IsInFlight;
+    private static bool IsNumericNodeId(string id) => int.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+
+    private void UpdateCachedNodeProps(string id, float? volume, bool? muted)
+    {
+        if (_nodePropsByName.TryGetValue(id, out (float? Volume, bool? Muted) ex))
+            _nodePropsByName[id] = (ex.Volume.HasValue && volume.HasValue ? volume : ex.Volume, ex.Muted.HasValue && muted.HasValue ? muted : ex.Muted);
+    }
+
+    private async Task<int> ResolveWpctlNodeIdAsync(string endpointId, CancellationToken ct)
     {
         string trimmed = endpointId.Trim();
-        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numericId))
-        {
-            return numericId;
-        }
-
-        if (_nodeIdsByName.TryGetValue(trimmed, out int cachedId))
-        {
-            return cachedId;
-        }
-
-        await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-        if (_nodeIdsByName.TryGetValue(trimmed, out int refreshedId))
-        {
-            return refreshedId;
-        }
-
-        throw new AudioBackendException($"PipeWire endpoint '{endpointId}' was not found.");
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int num)) return num;
+        if (_nodeIdsByName.TryGetValue(trimmed, out int cached)) return cached;
+        await QueryGraphAsync(ct).ConfigureAwait(false);
+        return _nodeIdsByName.TryGetValue(trimmed, out int refreshed) ? refreshed : throw new AudioBackendException($"PipeWire endpoint '{endpointId}' was not found.");
     }
 
-    private async Task<(float VolumeScalar, bool IsMuted)> QueryWpctlVolumeAsync(
-        string endpointId,
-        CancellationToken cancellationToken)
+    private async Task<(float Volume, bool Muted)> QueryWpctlVolumeAsync(string endpointId, CancellationToken ct)
     {
-        int nodeId = await ResolveWpctlNodeIdAsync(endpointId, cancellationToken).ConfigureAwait(false);
-        LinuxProcessResult result = await RunWpctlCommandAsync(
-            ["get-volume", nodeId.ToString(CultureInfo.InvariantCulture)],
-            $"reading volume for '{endpointId}'",
-            cancellationToken).ConfigureAwait(false);
-
-        return PipeWireDumpParser.ParseWpctlVolume(result.StandardOutput);
+        int id = await ResolveWpctlNodeIdAsync(endpointId, ct).ConfigureAwait(false);
+        return PipeWireDumpParser.ParseWpctlVolume((await RunProcessAsync(WpctlExecutable, ["get-volume", id.ToString(CultureInfo.InvariantCulture)], $"reading volume for '{endpointId}'", ct).ConfigureAwait(false)).StandardOutput);
     }
 
-    private async Task<LinuxProcessResult> RunWpctlCommandAsync(
-        IReadOnlyList<string> arguments,
-        string operationName,
-        CancellationToken cancellationToken)
+    private async Task<LinuxProcessResult> RunProcessAsync(string exeName, IReadOnlyList<string> args, string op, CancellationToken ct)
     {
-        string wpctlExe = _processRunner.FindExecutable(WpctlExecutable) ?? WpctlExecutable;
-        LinuxProcessResult result;
-        try
-        {
-            result = await _processRunner.RunAsync(wpctlExe, arguments, timeout: null, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException)
-        {
-            throw new AudioBackendException($"Failed to execute wpctl while {operationName}: {ex.Message}", ex);
-        }
-
-        if (result.ExitCode != 0)
-        {
-            string details = FormatProcessErrorDetails(result);
-            throw new AudioBackendException(
-                string.IsNullOrWhiteSpace(details)
-                    ? $"wpctl exited with code {result.ExitCode} while {operationName}."
-                    : $"wpctl exited with code {result.ExitCode} while {operationName}: {details}",
-                errorCode: result.ExitCode);
-        }
-
-        return result;
+        string exe = _processRunner.FindExecutable(exeName) ?? exeName;
+        LinuxProcessResult r;
+        try { r = await _processRunner.RunAsync(exe, args, timeout: null, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException) { throw new AudioBackendException($"Failed to execute '{exe}' while {op}: {ex.Message}", ex); }
+        if (r.ExitCode == 0) return r;
+        string details = !string.IsNullOrWhiteSpace(r.StandardError) ? r.StandardError.Trim() : r.StandardOutput.Trim();
+        throw new AudioBackendException(string.IsNullOrWhiteSpace(details) ? $"{exeName} exited with code {r.ExitCode} while {op}." : $"{exeName} exited with code {r.ExitCode} while {op}: {details}", errorCode: r.ExitCode);
     }
 
     private void RestartMicMeterProcessIfRequested()
     {
-        StopMicMeterProcess();
+        StopManagedField(_micMeterGate, ref _micMeterProcess, ref _micMeterCts, clearMeteredNode: true);
+        if (IsDisposed || !_micMeteringRequested) return;
+        string? capture;
+        lock (_stateGate) capture = _resolvedCaptureNodeName;
+        if (string.IsNullOrWhiteSpace(capture)) return;
 
-        if (IsDisposed || !_micMeteringRequested)
-        {
-            return;
-        }
-
-        string? captureNodeName;
-        lock (_stateGate)
-        {
-            captureNodeName = _resolvedCaptureNodeName;
-        }
-
-        if (string.IsNullOrWhiteSpace(captureNodeName))
-        {
-            return;
-        }
-
-        string pwCatExe = _processRunner.FindExecutable(PwCatExecutable) ?? PwCatExecutable;
-        IManagedLinuxProcess? process = null;
-        CancellationTokenSource? cts = null;
-
+        IManagedLinuxProcess? proc = null; CancellationTokenSource? cts = null;
         try
         {
-            process = _processRunner.StartManaged(
-                pwCatExe,
-                ["--record", "--target", captureNodeName, "--format", "f32", "--rate", "48000", "--channels", "1", "-"],
-                redirectStandardOutput: true,
-                redirectStandardError: false);
-
-            Stream? stdout = process.StandardOutputStream;
-            if (stdout is null)
-            {
-                process.Terminate();
-                process.Dispose();
-                return;
-            }
-
+            proc = _processRunner.StartManaged(_processRunner.FindExecutable(PwCatExecutable) ?? PwCatExecutable, ["--record", "--target", capture, "--format", "f32", "--rate", "48000", "--channels", "1", "-"], redirectStandardOutput: true, redirectStandardError: false);
+            if (proc.StandardOutputStream is not { } stdout) { StopManaged(proc, null); return; }
             cts = new CancellationTokenSource();
-            CancellationToken token = cts.Token;
-            Task readerTask = Task.Run(() => ReadMicMeterStreamAsync(stdout, token), token);
-
+            _ = Task.Run(() => ReadMicMeterStreamAsync(stdout, cts.Token), cts.Token);
             lock (_micMeterGate)
             {
-                if (IsDisposed || !_micMeteringRequested)
-                {
-                    cts.Cancel();
-                    process.Terminate();
-                    process.Dispose();
-                    cts.Dispose();
-                    return;
-                }
-
-                _micMeterProcess = process;
-                _micMeterCts = cts;
-                _micMeterTask = readerTask;
-                _meteredCaptureNodeName = captureNodeName;
+                if (IsDisposed || !_micMeteringRequested) { StopManaged(proc, cts); return; }
+                _micMeterProcess = proc; _micMeterCts = cts; _meteredCaptureNodeName = capture;
             }
         }
-        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
-        {
-            cts?.Dispose();
-            if (process is not null)
-            {
-                try
-                {
-                    process.Terminate();
-                    process.Dispose();
-                }
-                catch
-                {
-                    // Best-effort cleanup.
-                }
-            }
-        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException) { StopManaged(proc, cts); }
     }
 
-    private async Task ReadMicMeterStreamAsync(Stream stdout, CancellationToken cancellationToken)
+    private async Task ReadMicMeterStreamAsync(Stream stdout, CancellationToken ct)
     {
-        byte[] readBuffer = new byte[4096];
-        int carryCount = 0;
-
+        byte[] buf = new byte[4096];
+        int carry = 0;
         try
         {
-            while (!cancellationToken.IsCancellationRequested && !IsDisposed)
+            while (!ct.IsCancellationRequested && !IsDisposed)
             {
-                int bytesRead = await stdout.ReadAsync(
-                    readBuffer.AsMemory(carryCount, readBuffer.Length - carryCount),
-                    cancellationToken).ConfigureAwait(false);
-
-                if (bytesRead <= 0)
-                {
-                    break;
-                }
-
-                int totalBytes = carryCount + bytesRead;
-                int alignedBytes = totalBytes - (totalBytes % sizeof(float));
-
-                if (alignedBytes > 0)
-                {
-                    float peak = ComputeFloat32Peak(readBuffer.AsSpan(0, alignedBytes));
-                    Volatile.Write(ref _micPeakBits, BitConverter.SingleToInt32Bits(peak));
-                    Volatile.Write(ref _lastMicFrameTicks, Environment.TickCount64);
-                }
-
-                carryCount = totalBytes - alignedBytes;
-                if (carryCount > 0)
-                {
-                    Buffer.BlockCopy(readBuffer, alignedBytes, readBuffer, 0, carryCount);
-                }
+                int read = await stdout.ReadAsync(buf.AsMemory(carry, buf.Length - carry), ct).ConfigureAwait(false);
+                if (read <= 0) break;
+                int total = carry + read, aligned = total - (total % sizeof(float));
+                if (aligned > 0) { Volatile.Write(ref _micPeakBits, BitConverter.SingleToInt32Bits(ComputeFloat32Peak(buf.AsSpan(0, aligned)))); Volatile.Write(ref _lastMicFrameTicks, Environment.TickCount64); }
+                carry = total - aligned;
+                if (carry > 0) Buffer.BlockCopy(buf, aligned, buf, 0, carry);
             }
         }
-        catch (OperationCanceledException)
-        {
-            // Expected on StopMicMetering / Dispose.
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-            // Process stdout closed during stop/shutdown.
-        }
-    }
-
-    private void StopMicMeterProcess()
-    {
-        IManagedLinuxProcess? process;
-        CancellationTokenSource? cts;
-
-        lock (_micMeterGate)
-        {
-            process = _micMeterProcess;
-            cts = _micMeterCts;
-            _micMeterProcess = null;
-            _micMeterCts = null;
-            _micMeterTask = null;
-            _meteredCaptureNodeName = null;
-        }
-
-        if (cts is not null)
-        {
-            try
-            {
-                cts.Cancel();
-            }
-            catch
-            {
-                // Ignore cancel race.
-            }
-        }
-
-        if (process is not null)
-        {
-            try
-            {
-                process.Terminate();
-                process.Dispose();
-            }
-            catch
-            {
-                // Ignore teardown race.
-            }
-        }
-
-        cts?.Dispose();
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
     }
 
     private void EnsureMonitorStarted()
     {
-        if (!_enableMonitoring || IsDisposed)
-        {
-            return;
-        }
-
+        if (!_enableMonitoring || IsDisposed) return;
         lock (_monitorGate)
         {
-            if (_monitorStartAttempted || _monitorProcess is not null || IsDisposed)
-            {
-                return;
-            }
-
+            if (_monitorStartAttempted || _monitorProcess is not null || IsDisposed) return;
             _monitorStartAttempted = true;
-            string pwDumpExe = _processRunner.FindExecutable(PwDumpExecutable) ?? PwDumpExecutable;
-
             try
             {
-                IManagedLinuxProcess process = _processRunner.StartManaged(
-                    pwDumpExe,
-                    ["--monitor"],
-                    redirectStandardOutput: true,
-                    redirectStandardError: false);
-
-                StreamReader? reader = process.StandardOutputReader;
-                if (reader is null)
-                {
-                    process.Terminate();
-                    process.Dispose();
-                    return;
-                }
-
+                IManagedLinuxProcess proc = _processRunner.StartManaged(_processRunner.FindExecutable(PwDumpExecutable) ?? PwDumpExecutable, ["--monitor"], redirectStandardOutput: true, redirectStandardError: false);
+                if (proc.StandardOutputReader is not { } reader) { StopManaged(proc, null); return; }
                 var cts = new CancellationTokenSource();
-                _monitorProcess = process;
-                _monitorCts = cts;
-                _monitorTask = Task.Run(() => RunMonitorLoopAsync(reader, cts.Token), cts.Token);
+                _monitorProcess = proc; _monitorCts = cts;
+                _ = Task.Run(() => RunMonitorLoopAsync(reader, cts.Token), cts.Token);
             }
-            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
-            {
-                // Monitoring is optional; endpoint queries still work without pw-dump --monitor.
-            }
+            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException) { }
         }
     }
 
-    private async Task RunMonitorLoopAsync(StreamReader reader, CancellationToken cancellationToken)
+    private async Task RunMonitorLoopAsync(StreamReader reader, CancellationToken ct)
     {
-        var frameFilter = new PipeWireMonitorFrameFilter(id => _knownRelevantObjectIds.ContainsKey(id));
-        var frameBuffer = new StringBuilder();
-        bool frameTooLarge = false;
+        var filter = new PipeWireMonitorFrameFilter(id => _knownRelevantObjectIds.ContainsKey(id));
+        var frame = new StringBuilder();
         CancellationTokenSource? debounceCts = null;
-        int bracketDepth = 0;
-        bool inString = false;
-        bool escapeNext = false;
-        bool sawArrayContent = false;
-
+        int depth = 0; bool inStr = false, esc = false, hasContent = false, tooLarge = false;
         try
         {
-            while (!cancellationToken.IsCancellationRequested && !IsDisposed)
+            while (!ct.IsCancellationRequested && !IsDisposed && await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
             {
-                string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null)
+                if (depth == 0 && string.IsNullOrWhiteSpace(line)) continue;
+                foreach (char c in line)
                 {
-                    break;
+                    if (depth > 0 && !tooLarge) { if (frame.Length < MaxMonitorFrameChars) frame.Append(c); else tooLarge = true; }
+                    if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+                    if (c == '"') inStr = true;
+                    else if (c == '[') { if (depth++ == 0) { frame.Clear().Append(c); hasContent = tooLarge = false; } }
+                    else if (c == ']' && depth > 0 && --depth == 0)
+                    {
+                        bool refresh = hasContent && (tooLarge || filter.ShouldRefresh(frame.ToString()));
+                        frame.Clear(); hasContent = tooLarge = false;
+                        if (refresh)
+                        {
+                            try { debounceCts?.Cancel(); } catch (ObjectDisposedException) { }
+                            debounceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            _ = DebouncedMonitorRefreshAsync(debounceCts);
+                        }
+                    }
+                    else if (depth > 0 && !char.IsWhiteSpace(c)) hasContent = true;
                 }
-
-                if (string.IsNullOrWhiteSpace(line) && bracketDepth == 0)
-                {
-                    continue;
-                }
-
-                for (int i = 0; i < line.Length; i++)
-                {
-                    char c = line[i];
-                    if (bracketDepth > 0 && !frameTooLarge)
-                    {
-                        if (frameBuffer.Length < MaxMonitorFrameChars)
-                        {
-                            frameBuffer.Append(c);
-                        }
-                        else
-                        {
-                            frameTooLarge = true;
-                        }
-                    }
-
-                    if (inString)
-                    {
-                        if (escapeNext)
-                        {
-                            escapeNext = false;
-                        }
-                        else if (c == '\\')
-                        {
-                            escapeNext = true;
-                        }
-                        else if (c == '"')
-                        {
-                            inString = false;
-                        }
-
-                        continue;
-                    }
-
-                    switch (c)
-                    {
-                        case '"':
-                            inString = true;
-                            break;
-                        case '[':
-                            if (bracketDepth == 0)
-                            {
-                                frameBuffer.Clear();
-                                frameBuffer.Append(c);
-                                frameTooLarge = false;
-                                sawArrayContent = false;
-                            }
-
-                            bracketDepth++;
-                            break;
-                        case ']':
-                            if (bracketDepth > 0)
-                            {
-                                bracketDepth--;
-                                if (bracketDepth == 0)
-                                {
-                                    bool shouldRefresh = sawArrayContent &&
-                                        (frameTooLarge || frameFilter.ShouldRefresh(frameBuffer.ToString()));
-                                    frameBuffer.Clear();
-                                    frameTooLarge = false;
-                                    sawArrayContent = false;
-
-                                    if (shouldRefresh)
-                                    {
-                                        try
-                                        {
-                                            debounceCts?.Cancel();
-                                        }
-                                        catch (ObjectDisposedException)
-                                        {
-                                            // Previous debounce task already completed and disposed its CTS.
-                                        }
-
-                                        CancellationTokenSource nextDebounceCts =
-                                            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                                        debounceCts = nextDebounceCts;
-                                        _ = DebouncedMonitorRefreshAsync(nextDebounceCts);
-                                    }
-                                }
-                            }
-                            break;
-                        default:
-                            if (bracketDepth > 0 && !char.IsWhiteSpace(c))
-                            {
-                                sawArrayContent = true;
-                            }
-                            break;
-                    }
-                }
-
-                if (bracketDepth > 0 && !frameTooLarge)
-                {
-                    if (frameBuffer.Length < MaxMonitorFrameChars)
-                    {
-                        frameBuffer.Append('\n');
-                    }
-                    else
-                    {
-                        frameTooLarge = true;
-                    }
-                }
+                if (depth > 0 && !tooLarge) { if (frame.Length < MaxMonitorFrameChars) frame.Append('\n'); else tooLarge = true; }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+        finally { try { debounceCts?.Cancel(); } catch (ObjectDisposedException) { } }
+    }
+
+    private async Task DebouncedMonitorRefreshAsync(CancellationTokenSource cts)
+    {
+        try
         {
-            // Expected during shutdown.
+            if (_monitorDebounceDelay > TimeSpan.Zero) await Task.Delay(_monitorDebounceDelay, cts.Token).ConfigureAwait(false);
+            if (!cts.IsCancellationRequested && !IsDisposed) await CheckForTopologyAndVolumeChangesAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        catch (Exception ex) when (ex is OperationCanceledException or AudioBackendException or ObjectDisposedException or IOException) { }
+        finally { cts.Dispose(); }
+    }
+
+    private async Task CheckForTopologyAndVolumeChangesAsync(CancellationToken ct)
+    {
+        lock (_monitorRefreshGate) { if (_monitorRefreshRunning) { _monitorRefreshDirty = true; return; } _monitorRefreshRunning = true; _monitorRefreshDirty = false; }
+        while (true)
         {
-            // Monitor stream closed during shutdown.
-        }
-        finally
-        {
-            // Ownership of each debounceCts belongs to DebouncedMonitorRefreshAsync so canceling
-            // here cannot race with Dispose while the task is observing the token.
+            bool again = false;
             try
             {
-                debounceCts?.Cancel();
+                PipeWireGraphSnapshot snap = await QueryGraphAsync(ct).ConfigureAwait(false);
+                string sig = BuildHardwareTopologySignature(snap);
+                bool changed; string? pb, cap;
+                lock (_stateGate) { changed = !string.Equals(_lastHardwareTopologySignature, sig, StringComparison.Ordinal); _lastHardwareTopologySignature = sig; pb = _resolvedPlaybackNodeName; cap = _resolvedCaptureNodeName; }
+                if (changed && !IsDisposed) EndpointsChanged?.Invoke(this, EventArgs.Empty);
+                await CheckNodeVolumeChangeAsync(snap, pb, false, ct).ConfigureAwait(false);
+                await CheckNodeVolumeChangeAsync(snap, cap, true, ct).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException)
-            {
-                // Already completed and disposed by DebouncedMonitorRefreshAsync.
-            }
+            finally { lock (_monitorRefreshGate) { if (_monitorRefreshDirty && !ct.IsCancellationRequested && !IsDisposed) { _monitorRefreshDirty = false; again = true; } else _monitorRefreshRunning = false; } }
+            if (!again) break;
         }
     }
 
-    private async Task DebouncedMonitorRefreshAsync(CancellationTokenSource debounceCts)
+    private async Task CheckNodeVolumeChangeAsync(PipeWireGraphSnapshot snap, string? name, bool isCapture, CancellationToken ct)
     {
-        CancellationToken cancellationToken = debounceCts.Token;
-        try
-        {
-            if (_monitorDebounceDelay > TimeSpan.Zero)
-            {
-                await Task.Delay(_monitorDebounceDelay, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (cancellationToken.IsCancellationRequested || IsDisposed)
-            {
-                return;
-            }
-
-            await CheckForTopologyAndVolumeChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            // Superseded by newer monitor event or shutting down.
-        }
-        catch (Exception ex) when (ex is AudioBackendException or ObjectDisposedException or IOException)
-        {
-            // Ignore transient races while PipeWire objects come and go.
-        }
-        finally
-        {
-            debounceCts.Dispose();
-        }
-    }
-
-    private async Task CheckForTopologyAndVolumeChangesAsync(CancellationToken cancellationToken)
-    {
-        PipeWireGraphSnapshot snapshot = await QueryGraphAsync(cancellationToken).ConfigureAwait(false);
-        string nextSignature = BuildHardwareTopologySignature(snapshot);
-
-        bool topologyChanged;
-        string? playbackNode;
-        string? captureNode;
-        lock (_stateGate)
-        {
-            topologyChanged = !string.Equals(_lastHardwareTopologySignature, nextSignature, StringComparison.Ordinal);
-            _lastHardwareTopologySignature = nextSignature;
-            playbackNode = _resolvedPlaybackNodeName;
-            captureNode = _resolvedCaptureNodeName;
-        }
-
-        if (topologyChanged && !IsDisposed)
-        {
-            EndpointsChanged?.Invoke(this, EventArgs.Empty);
-        }
-
-        if (!string.IsNullOrWhiteSpace(playbackNode) && _nodeIdsByName.ContainsKey(playbackNode))
-        {
-            await CheckNodeVolumeChangeAsync(playbackNode, isCapture: false, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (!string.IsNullOrWhiteSpace(captureNode) && _nodeIdsByName.ContainsKey(captureNode))
-        {
-            await CheckNodeVolumeChangeAsync(captureNode, isCapture: true, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private async Task CheckNodeVolumeChangeAsync(
-        string nodeName,
-        bool isCapture,
-        CancellationToken cancellationToken)
-    {
-        (float volume, bool muted) = await QueryWpctlVolumeAsync(nodeName, cancellationToken).ConfigureAwait(false);
-
+        if (string.IsNullOrWhiteSpace(name) || !_nodeIdsByName.ContainsKey(name) || IsMuteWriteInFlight(name)) return;
+        PipeWireNodeInfo? info = snap.Nodes.FirstOrDefault(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase));
+        (float vol, bool muted) = info is { VolumeScalar: { } v, IsMuted: { } m } ? (v, m) : await QueryWpctlVolumeAsync(name, ct).ConfigureAwait(false);
         bool changed;
         lock (_stateGate)
         {
-            (float Volume, bool Muted)? previous = isCapture ? _lastCaptureState : _lastPlaybackState;
-            changed = previous is null ||
-                      MathF.Abs(previous.Value.Volume - volume) > VolumeChangeEpsilon ||
-                      previous.Value.Muted != muted;
-
-            if (isCapture)
-            {
-                _lastCaptureState = (volume, muted);
-            }
-            else
-            {
-                _lastPlaybackState = (volume, muted);
-            }
+            (float Volume, bool Muted)? prev = isCapture ? _lastCaptureState : _lastPlaybackState;
+            changed = prev is null || MathF.Abs(prev.Value.Volume - vol) > VolumeChangeEpsilon || prev.Value.Muted != muted;
+            if (isCapture) _lastCaptureState = (vol, muted); else _lastPlaybackState = (vol, muted);
         }
-
-        if (changed && !IsDisposed)
-        {
-            EndpointVolumeChanged?.Invoke(
-                this,
-                new AudioVolumeChangedEventArgs(nodeName, isCapture, volume, muted));
-        }
+        if (changed && !IsDisposed) EndpointVolumeChanged?.Invoke(this, new(name, isCapture, vol, muted));
     }
 
-    private void UpdateTrackedEndpointState(string endpointId, float volume, bool muted)
+    private void UpdateTrackedState(string id, float? volume, bool? muted)
     {
         lock (_stateGate)
         {
-            if (_resolvedPlaybackNodeName is not null &&
-                string.Equals(_resolvedPlaybackNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                _lastPlaybackState = (volume, muted);
-            }
-
-            if (_resolvedCaptureNodeName is not null &&
-                string.Equals(_resolvedCaptureNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                _lastCaptureState = (volume, muted);
-            }
+            if (_resolvedPlaybackNodeName is not null && string.Equals(_resolvedPlaybackNodeName, id, StringComparison.OrdinalIgnoreCase))
+                _lastPlaybackState = (volume ?? _lastPlaybackState?.Volume ?? 1.0f, muted ?? _lastPlaybackState?.Muted ?? false);
+            if (_resolvedCaptureNodeName is not null && string.Equals(_resolvedCaptureNodeName, id, StringComparison.OrdinalIgnoreCase))
+                _lastCaptureState = (volume ?? _lastCaptureState?.Volume ?? 1.0f, muted ?? _lastCaptureState?.Muted ?? false);
         }
     }
 
-    private void UpdateTrackedEndpointVolume(string endpointId, float volume)
+    private void StopManagedField(Lock gate, ref IManagedLinuxProcess? processField, ref CancellationTokenSource? ctsField, bool clearMeteredNode)
     {
-        lock (_stateGate)
-        {
-            if (_resolvedPlaybackNodeName is not null &&
-                string.Equals(_resolvedPlaybackNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                bool muted = _lastPlaybackState?.Muted ?? false;
-                _lastPlaybackState = (volume, muted);
-            }
-
-            if (_resolvedCaptureNodeName is not null &&
-                string.Equals(_resolvedCaptureNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                bool muted = _lastCaptureState?.Muted ?? false;
-                _lastCaptureState = (volume, muted);
-            }
-        }
+        IManagedLinuxProcess? p; CancellationTokenSource? c;
+        lock (gate) { p = processField; c = ctsField; processField = null; ctsField = null; if (clearMeteredNode) _meteredCaptureNodeName = null; }
+        StopManaged(p, c);
     }
 
-    private void UpdateTrackedEndpointMute(string endpointId, bool muted)
+    private static void StopManaged(IManagedLinuxProcess? p, CancellationTokenSource? c)
     {
-        lock (_stateGate)
-        {
-            if (_resolvedPlaybackNodeName is not null &&
-                string.Equals(_resolvedPlaybackNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                float volume = _lastPlaybackState?.Volume ?? 1.0f;
-                _lastPlaybackState = (volume, muted);
-            }
-
-            if (_resolvedCaptureNodeName is not null &&
-                string.Equals(_resolvedCaptureNodeName, endpointId, StringComparison.OrdinalIgnoreCase))
-            {
-                float volume = _lastCaptureState?.Volume ?? 1.0f;
-                _lastCaptureState = (volume, muted);
-            }
-        }
+        try { c?.Cancel(); } catch { }
+        try { p?.Terminate(TimeSpan.Zero); p?.Dispose(); } catch { }
+        c?.Dispose();
     }
 
-    private void StopMonitor()
+    private static string BuildHardwareTopologySignature(PipeWireGraphSnapshot s) =>
+        string.Join('|', s.Nodes.Where(static n => !n.IsUngenuityVirtualNode && (n.IsAudioSink || n.IsAudioSource))
+            .OrderBy(static n => n.MediaClass, StringComparer.OrdinalIgnoreCase).ThenBy(static n => n.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(static n => $"{n.MediaClass}:{n.Name}:{n.Id}:{n.VendorId}:{n.ProductId}"));
+
+    private sealed class MuteWriteCoalescer
     {
-        IManagedLinuxProcess? process;
-        CancellationTokenSource? cts;
-
-        lock (_monitorGate)
-        {
-            process = _monitorProcess;
-            cts = _monitorCts;
-            _monitorProcess = null;
-            _monitorCts = null;
-            _monitorTask = null;
-        }
-
-        if (cts is not null)
-        {
-            try
-            {
-                cts.Cancel();
-            }
-            catch
-            {
-                // Ignore cancel race.
-            }
-        }
-
-        if (process is not null)
-        {
-            try
-            {
-                process.Terminate();
-                process.Dispose();
-            }
-            catch
-            {
-                // Ignore teardown race.
-            }
-        }
-
-        cts?.Dispose();
+        private int _inFlight;
+        public Lock Gate { get; } = new();
+        public bool DesiredMute { get; set; }
+        public bool HasPending { get; set; }
+        public Task? FlushTask { get; set; }
+        public bool IsInFlight { get => Volatile.Read(ref _inFlight) != 0; set => Volatile.Write(ref _inFlight, value ? 1 : 0); }
     }
-
-    private static string BuildHardwareTopologySignature(PipeWireGraphSnapshot snapshot) =>
-        string.Join(
-            '|',
-            snapshot.Nodes
-                .Where(static n => !n.IsUngenuityVirtualNode && (n.IsAudioSink || n.IsAudioSource))
-                .OrderBy(static n => n.MediaClass, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(static n => n.Name, StringComparer.OrdinalIgnoreCase)
-                .Select(static n => $"{n.MediaClass}:{n.Name}:{n.Id}:{n.VendorId}:{n.ProductId}"));
-
-    private static string FormatProcessErrorDetails(LinuxProcessResult result) =>
-        !string.IsNullOrWhiteSpace(result.StandardError)
-            ? result.StandardError.Trim()
-            : result.StandardOutput.Trim();
 }

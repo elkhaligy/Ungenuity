@@ -31,6 +31,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly IHeadsetDriverDiscovery? _driverDiscovery;
     private readonly IPlatformShellService? _platformShell;
     private readonly Lock _driverStateGate = new();
+    private readonly Lock _endpointRefreshGate = new();
+    private Task<bool>? _inFlightEndpointRefresh;
+    private bool _endpointRefreshDirty;
+    private bool _endpointRefreshChangedAccumulated;
 
     private readonly IHeadsetDriver _injectedDriver;
     private IHeadsetDriver _activeDriver;
@@ -136,6 +140,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public UpdateViewModel Updates { get; }
     public ShortcutDispatcher Shortcuts { get; }
     public CustomKeybindsViewModel CustomKeybinds { get; }
+
+    public const int CustomKeybindsTabIndex = 5;
+
+    public bool ShowCustomKeybindsNav { get; init; } = !OperatingSystem.IsLinux();
 
     public bool IsShortcutsSupported => Shortcuts.IsSupported;
 
@@ -727,7 +735,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _ => null,
         };
 
-        if (tabIndex is >= 0 and <= 6)
+        if (tabIndex is >= 0 and <= 6 && (tabIndex.Value != CustomKeybindsTabIndex || ShowCustomKeybindsNav))
         {
             SelectedTabIndex = tabIndex.Value;
         }
@@ -1066,8 +1074,95 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task<bool> RefreshEndpointsAsync(CancellationToken cancellationToken = default)
     {
-        AudioEndpointInfo? playback = await AudioEq.RefreshPlaybackEndpointAsync(cancellationToken).ConfigureAwait(false);
-        AudioEndpointInfo? capture = await Microphone.RefreshCaptureEndpointAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        TaskCompletionSource<bool>? ownerTcs = null;
+        Task<bool> sharedTask;
+        lock (_endpointRefreshGate)
+        {
+            if (_inFlightEndpointRefresh is not null)
+            {
+                _endpointRefreshDirty = true;
+                sharedTask = _inFlightEndpointRefresh;
+            }
+            else
+            {
+                ownerTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _inFlightEndpointRefresh = ownerTcs.Task;
+                _endpointRefreshDirty = false;
+                _endpointRefreshChangedAccumulated = false;
+                sharedTask = ownerTcs.Task;
+            }
+        }
+
+        if (ownerTcs is not null)
+        {
+            _ = ExecuteCoalescedEndpointRefreshAsync(ownerTcs);
+        }
+
+        return await sharedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ExecuteCoalescedEndpointRefreshAsync(TaskCompletionSource<bool> ownerTcs)
+    {
+        try
+        {
+            while (true)
+            {
+                bool changed = await RunSingleEndpointRefreshPassAsync(CancellationToken.None).ConfigureAwait(false);
+
+                bool runAgain;
+                bool accumulated;
+                lock (_endpointRefreshGate)
+                {
+                    _endpointRefreshChangedAccumulated |= changed;
+                    if (_endpointRefreshDirty && !_disposed)
+                    {
+                        _endpointRefreshDirty = false;
+                        runAgain = true;
+                        accumulated = _endpointRefreshChangedAccumulated;
+                    }
+                    else
+                    {
+                        runAgain = false;
+                        accumulated = _endpointRefreshChangedAccumulated;
+                        if (ReferenceEquals(_inFlightEndpointRefresh, ownerTcs.Task))
+                        {
+                            _inFlightEndpointRefresh = null;
+                        }
+                    }
+                }
+
+                if (!runAgain)
+                {
+                    ownerTcs.TrySetResult(accumulated);
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_endpointRefreshGate)
+            {
+                _endpointRefreshDirty = false;
+                if (ReferenceEquals(_inFlightEndpointRefresh, ownerTcs.Task))
+                {
+                    _inFlightEndpointRefresh = null;
+                }
+            }
+
+            ownerTcs.TrySetException(ex);
+        }
+    }
+
+    private async Task<bool> RunSingleEndpointRefreshPassAsync(CancellationToken cancellationToken)
+    {
+        Task<AudioEndpointInfo?> playbackTask = AudioEq.RefreshPlaybackEndpointAsync(cancellationToken);
+        Task<AudioEndpointInfo?> captureTask = Microphone.RefreshCaptureEndpointAsync(cancellationToken);
+        await Task.WhenAll(playbackTask, captureTask).ConfigureAwait(false);
+
+        AudioEndpointInfo? playback = playbackTask.Result;
+        AudioEndpointInfo? capture = captureTask.Result;
 
         _profileApplier.SetResolvedEndpoints(playback, capture);
 

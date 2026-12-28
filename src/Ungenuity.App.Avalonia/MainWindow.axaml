@@ -105,6 +105,7 @@
                                   Content="Headset &amp; Sidetone" />
 
             <controls:NavRailItem GroupName="MainNav"
+                                  IsVisible="{Binding ShowCustomKeybindsNav}"
                                   IsChecked="{Binding SelectedTabIndex, Mode=TwoWay, Converter={StaticResource IntEqualsConverter}, ConverterParameter=5}"
                                   IconData="{DynamicResource IconKeyboard}"
                                   Content="Custom Keybinds" />
