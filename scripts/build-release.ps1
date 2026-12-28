@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "2.4.0",
+    [string]$Version = "3.0.0",
     [switch]$SkipTests,
     [string]$EqApoSha256 = ""
 )
@@ -13,7 +13,9 @@ $publishDir = Join-Path $repoRoot "artifacts\publish\win-x64"
 $releaseDir = Join-Path $repoRoot "artifacts\release"
 $appProject = Join-Path $repoRoot "src\Ungenuity.App.Avalonia\Ungenuity.App.Avalonia.csproj"
 $testsProject = Join-Path $repoRoot "tests\Ungenuity.Tests\Ungenuity.Tests.csproj"
-$testsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests\bin\Release\net10.0-windows\Ungenuity.Tests.dll"
+$testsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests\bin\Release\net10.0\Ungenuity.Tests.dll"
+$windowsTestsProject = Join-Path $repoRoot "tests\Ungenuity.Tests.Windows\Ungenuity.Tests.Windows.csproj"
+$windowsTestsAssembly = Join-Path $repoRoot "tests\Ungenuity.Tests.Windows\bin\Release\net10.0-windows\Ungenuity.Tests.Windows.dll"
 $issPath = Join-Path $repoRoot "installer\Ungenuity.iss"
 
 $normalizedEqApoSha256 = $EqApoSha256.Trim().ToLowerInvariant()
@@ -55,23 +57,33 @@ Write-Host "==> Ungenuity Release Build v$Version" -ForegroundColor Cyan
 
 # 1. Run unit tests unless skipped
 if (-not $SkipTests) {
-    Write-Host "==> [1/7] Building and running unit tests..." -ForegroundColor Cyan
+    Write-Host "==> [1/6] Building and running unit tests..." -ForegroundColor Cyan
     & dotnet build $testsProject -c Release /nr:false
     if ($LASTEXITCODE -ne 0) {
-        throw "Test project build failed with exit code $LASTEXITCODE."
+        throw "Cross-platform test project build failed with exit code $LASTEXITCODE."
+    }
+
+    & dotnet build $windowsTestsProject -c Release /nr:false
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows test project build failed with exit code $LASTEXITCODE."
     }
 
     & dotnet vstest $testsAssembly
     if ($LASTEXITCODE -ne 0) {
-        throw "Unit tests failed with exit code $LASTEXITCODE."
+        throw "Cross-platform unit tests failed with exit code $LASTEXITCODE."
+    }
+
+    & dotnet vstest $windowsTestsAssembly
+    if ($LASTEXITCODE -ne 0) {
+        throw "Windows unit tests failed with exit code $LASTEXITCODE."
     }
 }
 else {
-    Write-Host "==> [1/7] Skipping unit tests (-SkipTests specified)." -ForegroundColor Yellow
+    Write-Host "==> [1/6] Skipping unit tests (-SkipTests specified)." -ForegroundColor Yellow
 }
 
 # 2. Clean publish and release artifact directories
-Write-Host "==> [2/7] Cleaning artifacts/publish/win-x64 and artifacts/release..." -ForegroundColor Cyan
+Write-Host "==> [2/6] Cleaning artifacts/publish/win-x64 and artifacts/release..." -ForegroundColor Cyan
 foreach ($dir in @($publishDir, $releaseDir)) {
     if (Test-Path -LiteralPath $dir) {
         Remove-Item -LiteralPath $dir -Recurse -Force
@@ -80,7 +92,7 @@ foreach ($dir in @($publishDir, $releaseDir)) {
 }
 
 # 3. Publish single-file self-contained win-x64 binary
-Write-Host "==> [3/7] Publishing Ungenuity.App.Avalonia (win-x64 single-file)..." -ForegroundColor Cyan
+Write-Host "==> [3/6] Publishing Ungenuity.App.Avalonia (win-x64 single-file)..." -ForegroundColor Cyan
 & dotnet publish $appProject `
     -c Release `
     -f net10.0-windows `
@@ -97,7 +109,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 4. Assert publish output invariants
-Write-Host "==> [4/7] Verifying publish output invariants..." -ForegroundColor Cyan
+Write-Host "==> [4/6] Verifying publish output invariants..." -ForegroundColor Cyan
 $publishedExe = Join-Path $publishDir "Ungenuity.exe"
 if (-not (Test-Path -LiteralPath $publishedExe)) {
     throw "Expected published executable not found at '$publishedExe'."
@@ -115,56 +127,8 @@ if ($svvFiles.Count -gt 0) {
     throw "Publish directory contains unexpected SoundVolumeView binaries: $svvList"
 }
 
-# 5. Build portable zip archive
-Write-Host "==> [5/7] Building portable ZIP archive..." -ForegroundColor Cyan
-$portableZipName = "Ungenuity-v$Version-win-x64-portable.zip"
-$portableZipPath = Join-Path $releaseDir $portableZipName
-$portableStageDir = Join-Path $releaseDir "_portable-stage"
-
-if (Test-Path -LiteralPath $portableStageDir) {
-    Remove-Item -LiteralPath $portableStageDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $portableStageDir -Force | Out-Null
-
-try {
-    Copy-Item -Path (Join-Path $publishDir "*") -Destination $portableStageDir -Recurse -Force
-    Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $portableStageDir "LICENSE") -Force
-
-    $portableNotes = @(
-        "Ungenuity v$Version (Portable Windows x64)"
-        "============================================"
-        ""
-        "Quick Start:"
-        "  Run Ungenuity.exe directly. User profiles and application logs are stored in %AppData%\Ungenuity\."
-        ""
-        "Windows Spatial Audio (SoundVolumeView):"
-        "  SoundVolumeView is not bundled in this archive. To enable in-app DTS Headphone:X and"
-        "  Windows Sonic switching, download NirSoft's 64-bit SoundVolumeView zip from:"
-        "    https://www.nirsoft.net/utils/sound_volume_view.html"
-        "  and extract the full archive contents into a Tools\SoundVolumeView\ folder next to Ungenuity.exe:"
-        "    <portable-folder>\Tools\SoundVolumeView\SoundVolumeView.exe"
-        ""
-        "Optional Audio DSP (Equalizer APO + RNNoise):"
-        "  - Equalizer APO 1.4.2 (required for Software EQ, HeSuVi & Mic DSP):"
-        "      https://sourceforge.net/projects/equalizerapo/files/1.4.2/"
-        "  - RNNoise VST2 v1.22 (optional AI Noise Suppression):"
-        "      https://github.com/werman/noise-suppression-for-voice/releases/tag/v1.22"
-        "    Place the 64-bit VST2 DLL (rnnoise_mono.dll) in C:\Program Files\EqualizerAPO\VSTPlugins\"
-    ) -join "`r`n"
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText((Join-Path $portableStageDir "PORTABLE.txt"), $portableNotes + "`r`n", $utf8NoBom)
-
-    Compress-Archive -Path (Join-Path $portableStageDir "*") -DestinationPath $portableZipPath -CompressionLevel Optimal -Force
-}
-finally {
-    if (Test-Path -LiteralPath $portableStageDir) {
-        Remove-Item -LiteralPath $portableStageDir -Recurse -Force
-    }
-}
-
-# 6. Locate ISCC.exe and compile Inno Setup installer
-Write-Host "==> [6/7] Compiling Inno Setup installer..." -ForegroundColor Cyan
+# 5. Locate ISCC.exe and compile Inno Setup installer
+Write-Host "==> [5/6] Compiling Inno Setup installer..." -ForegroundColor Cyan
 $isccPath = Find-InnoSetupCompiler
 Write-Host "    Using ISCC: $isccPath"
 
@@ -188,9 +152,9 @@ if (-not (Test-Path -LiteralPath $setupExePath)) {
     throw "Expected installer executable not found at '$setupExePath'."
 }
 
-# 7. Generate SHA256SUMS.txt and print release summary
-Write-Host "==> [7/7] Generating SHA256SUMS.txt..." -ForegroundColor Cyan
-$releaseArtifacts = @($setupExePath, $portableZipPath)
+# 6. Generate SHA256SUMS.txt and print release summary
+Write-Host "==> [6/6] Generating SHA256SUMS.txt..." -ForegroundColor Cyan
+$releaseArtifacts = @($setupExePath)
 $checksumLines = New-Object System.Collections.Generic.List[string]
 $summaryRows = New-Object System.Collections.Generic.List[object]
 

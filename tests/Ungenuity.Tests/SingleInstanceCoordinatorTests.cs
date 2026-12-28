@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
-using Microsoft.Win32;
 using Ungenuity.App.Avalonia.Services;
-using Ungenuity.App.Services;
 using Ungenuity.Presentation.Services;
 
 namespace Ungenuity.Tests;
@@ -12,57 +10,12 @@ public sealed class SingleInstanceCoordinatorTests : IDisposable
         Path.GetTempPath(),
         $"ug_{Guid.NewGuid():N}"[..12]);
 
-    private readonly string _testStartupSubKey = $@"Software\UngenuityTests\AvaloniaStartup_{Guid.NewGuid():N}";
-
     public void Dispose()
     {
         if (Directory.Exists(_shortTempDir))
         {
             Directory.Delete(_shortTempDir, recursive: true);
         }
-
-        if (OperatingSystem.IsWindows())
-        {
-            Registry.CurrentUser.DeleteSubKeyTree(_testStartupSubKey, throwOnMissingSubKey: false);
-        }
-    }
-
-    [Fact]
-    public async Task WindowsBackend_SecondInstanceDetected_SignalsPrimaryThroughUiDispatcher_AndDisposesCleanly()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        string channel = $"UngenuityTest.Win.{Guid.NewGuid():N}";
-        using var primary = SingleInstanceCoordinator.AcquireWindows(channel);
-        Assert.True(primary.IsPrimaryInstance);
-
-        using var secondarySameThread = SingleInstanceCoordinator.AcquireWindows(channel);
-        Assert.False(secondarySameThread.IsPrimaryInstance);
-
-        bool secondaryBackgroundIsPrimary = await Task.Run(() =>
-        {
-            using var bg = SingleInstanceCoordinator.AcquireWindows(channel);
-            return bg.IsPrimaryInstance;
-        });
-        Assert.False(secondaryBackgroundIsPrimary);
-
-        var uiDispatcher = new RecordingUiDispatcher();
-        using var activatedSignal = new ManualResetEventSlim(false);
-        primary.StartListening(uiDispatcher, () => activatedSignal.Set());
-
-        bool signaled = secondarySameThread.TrySignalPrimary(TimeSpan.FromSeconds(2));
-        Assert.True(signaled);
-        Assert.True(activatedSignal.Wait(TimeSpan.FromSeconds(2)));
-        Assert.Equal(1, uiDispatcher.InvokeCount);
-
-        secondarySameThread.Dispose();
-        primary.Dispose();
-
-        using var reacquired = SingleInstanceCoordinator.AcquireWindows(channel);
-        Assert.True(reacquired.IsPrimaryInstance);
     }
 
     [Fact]
@@ -105,79 +58,6 @@ public sealed class SingleInstanceCoordinatorTests : IDisposable
 
         Assert.Throws<ObjectDisposedException>(() => coordinator.TrySignalPrimary());
         Assert.Throws<ObjectDisposedException>(() => coordinator.StartListening(() => { }));
-    }
-
-    [Fact]
-    public void AvaloniaPlatformShellService_ToggleStartup_WritesQuotedProcessPathAndCleansLegacyValue()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        using (RegistryKey legacyKey = Registry.CurrentUser.CreateSubKey(_testStartupSubKey, writable: true))
-        {
-            legacyKey.SetValue(AvaloniaPlatformShellService.LegacyValueName, "\"C:\\Old\\CloudControl.exe\"", RegistryValueKind.String);
-        }
-
-        const string expectedPath = @"C:\Program Files\Ungenuity\Ungenuity.exe";
-        var shell = new AvaloniaPlatformShellService(
-            topLevelProvider: static () => null,
-            enableWindowsStartup: true,
-            executablePathOverride: expectedPath,
-            runRegistrySubKeyOverride: _testStartupSubKey);
-
-        Assert.True(shell.SupportsLaunchOnStartup);
-        Assert.False(shell.IsLaunchOnStartupEnabled());
-
-        shell.SetLaunchOnStartupEnabled(true);
-        Assert.True(shell.IsLaunchOnStartupEnabled());
-
-        using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(_testStartupSubKey, writable: false))
-        {
-            Assert.NotNull(key);
-            Assert.Equal($"\"{expectedPath}\"", key.GetValue(AvaloniaPlatformShellService.ValueName));
-            Assert.Null(key.GetValue(AvaloniaPlatformShellService.LegacyValueName));
-        }
-
-        shell.SetLaunchOnStartupEnabled(false);
-        Assert.False(shell.IsLaunchOnStartupEnabled());
-
-        var defaultShell = new AvaloniaPlatformShellService(topLevelProvider: static () => null);
-        Assert.False(string.IsNullOrWhiteSpace(defaultShell.ExecutablePath));
-        Assert.Equal(Environment.ProcessPath, defaultShell.ExecutablePath);
-    }
-
-    [Fact]
-    public void AvaloniaPlatformShellService_UsesSameRunRegistryValueNameAsLegacyWpfStartupService_AndReplacesV111Entry()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
-        Assert.Equal(WindowsStartupService.RunRegistrySubKey, AvaloniaPlatformShellService.DefaultRunRegistrySubKey);
-        Assert.Equal(WindowsStartupService.ValueName, AvaloniaPlatformShellService.ValueName);
-        Assert.Equal("Ungenuity", AvaloniaPlatformShellService.ValueName);
-        Assert.Equal(WindowsStartupService.LegacyValueName, AvaloniaPlatformShellService.LegacyValueName);
-
-        var legacyWpfStartup = new WindowsStartupService(@"C:\Program Files\Ungenuity\Ungenuity.App.exe", _testStartupSubKey);
-        legacyWpfStartup.SetEnabled(true);
-
-        const string newExePath = @"C:\Program Files\Ungenuity\Ungenuity.exe";
-        var avaloniaShell = new AvaloniaPlatformShellService(
-            topLevelProvider: static () => null,
-            enableWindowsStartup: true,
-            executablePathOverride: newExePath,
-            runRegistrySubKeyOverride: _testStartupSubKey);
-
-        Assert.True(avaloniaShell.IsLaunchOnStartupEnabled());
-        avaloniaShell.SetLaunchOnStartupEnabled(true);
-
-        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(_testStartupSubKey, writable: false);
-        Assert.NotNull(key);
-        Assert.Equal([AvaloniaPlatformShellService.ValueName], key.GetValueNames());
-        Assert.Equal($"\"{newExePath}\"", key.GetValue(AvaloniaPlatformShellService.ValueName));
     }
 
     [Fact]

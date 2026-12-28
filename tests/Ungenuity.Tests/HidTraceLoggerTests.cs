@@ -117,7 +117,7 @@ public sealed class HidTraceLoggerTests
 
     private sealed class StubPrerequisitesChecker : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, true, @"C:\APO\VST\rnnoise.dll", true, @"C:\SVV.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, true, @"C:\APO\VST\rnnoise.dll", true, @"C:\SVV.exe", []);
     }
 
     private sealed class StubPlatformShellService : IPlatformShellService

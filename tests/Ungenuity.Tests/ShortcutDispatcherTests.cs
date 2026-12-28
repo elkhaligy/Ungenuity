@@ -205,6 +205,68 @@ public sealed class ShortcutDispatcherTests
         Assert.True(harness.MainViewModel.AudioEq.IsEqBypassed);
     }
 
+    [Fact]
+    public async Task RapidToggleMicMute_UpdatesUiImmediately_SkipsGetCaptureMute_AndNeverTriggersDspWrites()
+    {
+        using var harness = new ShortcutHarness(HeadsetCapabilities.HardwareMicMuteEvents);
+        harness.Endpoints.CaptureEndpoint = new AudioEndpointInfo("cap-mic", "Headset Mic", true);
+        harness.MainViewModel.Shortcuts.UpdateSettings(new ShortcutSettings
+        {
+            Enabled = true,
+            Bindings = [new(ShortcutAction.ToggleMicMute, new ShortcutTrigger(ShortcutInputKind.Keyboard, ShortcutKey.M))],
+        });
+        await harness.MainViewModel.InitializeAsync();
+        Assert.True(harness.MainViewModel.Microphone.HasCaptureEndpoint);
+
+        int dspCallsBefore = harness.Dsp.TotalApplyCalls;
+        var firstSetStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writtenMuteStates = new List<bool>();
+        int setCalls = 0;
+
+        harness.Endpoints.SetMuteHandler = async muted =>
+        {
+            int n = Interlocked.Increment(ref setCalls);
+            lock (writtenMuteStates)
+            {
+                writtenMuteStates.Add(muted);
+            }
+
+            if (n == 1)
+            {
+                firstSetStarted.TrySetResult();
+                await releaseFirstSet.Task;
+            }
+        };
+
+        // Fire rapid toggles: optimistic UI updates immediately before SetCaptureMuteAsync completes,
+        // zero GetCaptureMuteAsync calls occur when capture endpoint is resolved, and latest-wins
+        // write coalescing lives in PipeWireEndpointService.
+        Task t1 = harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleMicMute, true));
+        await firstSetStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(harness.MainViewModel.Microphone.IsMicMuted);
+
+        Task t2 = harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleMicMute, true));
+        Assert.False(harness.MainViewModel.Microphone.IsMicMuted);
+        Task t3 = harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleMicMute, true));
+        Assert.True(harness.MainViewModel.Microphone.IsMicMuted);
+        Task t4 = harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleMicMute, true));
+        Assert.False(harness.MainViewModel.Microphone.IsMicMuted);
+
+        releaseFirstSet.SetResult();
+        await Task.WhenAll(t1, t2, t3, t4);
+
+        Assert.Equal(0, harness.Endpoints.GetCaptureMuteCalls);
+        Assert.Equal(4, Volatile.Read(ref setCalls));
+        Assert.False(writtenMuteStates[^1]);
+        Assert.Equal(dspCallsBefore, harness.Dsp.TotalApplyCalls);
+
+        // Hardware mic mute changes must also never trigger DSP writes.
+        harness.Driver.RaiseHardwareMicMute(true);
+        harness.Driver.RaiseHardwareMicMute(false);
+        Assert.Equal(dspCallsBefore, harness.Dsp.TotalApplyCalls);
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 1500)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -306,19 +368,36 @@ public sealed class ShortcutDispatcherTests
     private sealed class FakeAudioEndpointService : IAudioEndpointService
     {
         public bool CaptureMuted { get; set; }
+        public int GetCaptureMuteCalls { get; private set; }
+        public AudioEndpointInfo? CaptureEndpoint { get; set; }
+        public Func<bool, Task>? SetMuteHandler { get; set; }
         public event EventHandler<AudioVolumeChangedEventArgs>? EndpointVolumeChanged { add { } remove { } }
         public event EventHandler? EndpointsChanged { add { } remove { } }
         public void SetAudioTarget(HeadsetAudioTarget audioTarget) { }
         public Task<IReadOnlyList<AudioEndpointInfo>> GetPlaybackEndpointsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<AudioEndpointInfo>>([]);
-        public Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<AudioEndpointInfo>>([]);
+        public Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<AudioEndpointInfo>>(CaptureEndpoint is null ? [] : [CaptureEndpoint]);
         public Task<AudioEndpointInfo?> FindHeadsetPlaybackEndpointAsync(CancellationToken cancellationToken = default) => Task.FromResult<AudioEndpointInfo?>(null);
-        public Task<AudioEndpointInfo?> FindHeadsetCaptureEndpointAsync(CancellationToken cancellationToken = default) => Task.FromResult<AudioEndpointInfo?>(null);
+        public Task<AudioEndpointInfo?> FindHeadsetCaptureEndpointAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaptureEndpoint);
         public Task<float> GetMasterVolumeAsync(string endpointId, CancellationToken cancellationToken = default) => Task.FromResult(1.0f);
         public Task SetMasterVolumeAsync(string endpointId, float volumeScalar, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<bool> GetMuteAsync(string endpointId, CancellationToken cancellationToken = default) => Task.FromResult(CaptureMuted);
-        public Task SetMuteAsync(string endpointId, bool muted, CancellationToken cancellationToken = default) { CaptureMuted = muted; return Task.CompletedTask; }
-        public Task<bool?> GetCaptureMuteAsync(CancellationToken cancellationToken = default) => Task.FromResult<bool?>(CaptureMuted);
-        public Task SetCaptureMuteAsync(bool muted, CancellationToken cancellationToken = default) { CaptureMuted = muted; return Task.CompletedTask; }
+        public async Task SetMuteAsync(string endpointId, bool muted, CancellationToken cancellationToken = default)
+        {
+            CaptureMuted = muted;
+            if (SetMuteHandler is not null)
+            {
+                await SetMuteHandler(muted);
+            }
+        }
+        public Task<bool?> GetCaptureMuteAsync(CancellationToken cancellationToken = default) { GetCaptureMuteCalls++; return Task.FromResult<bool?>(CaptureMuted); }
+        public async Task SetCaptureMuteAsync(bool muted, CancellationToken cancellationToken = default)
+        {
+            CaptureMuted = muted;
+            if (SetMuteHandler is not null)
+            {
+                await SetMuteHandler(muted);
+            }
+        }
         public float GetPeakLevel(string endpointId) => 0f;
         public float GetHeadsetMicPeakLevel() => 0f;
         public void Dispose() { }
@@ -341,18 +420,19 @@ public sealed class ShortcutDispatcherTests
 
     private sealed class FakeDspConfigWriter : IDspConfigWriter
     {
+        public int TotalApplyCalls { get; private set; }
         public void SetAudioTarget(HeadsetAudioTarget audioTarget) { }
         public void SetResolvedEndpoints(AudioEndpointInfo? playbackEndpoint, AudioEndpointInfo? captureEndpoint) { }
         public void EnsureMasterConfigIncludes() { }
-        public Task ApplyEqAsync(EqProfile eqProfile, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ApplyPlaybackAsync(EqProfile eqProfile, SpatialMode spatialMode = SpatialMode.Off, string? heSuViWavPath = null, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ApplyMicDspAsync(MicDspSettings micSettings, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ApplyProfileAsync(UserProfile profile, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ApplyEqAsync(EqProfile eqProfile, CancellationToken cancellationToken = default) { TotalApplyCalls++; return Task.CompletedTask; }
+        public Task ApplyPlaybackAsync(EqProfile eqProfile, SpatialMode spatialMode = SpatialMode.Off, string? heSuViWavPath = null, CancellationToken cancellationToken = default) { TotalApplyCalls++; return Task.CompletedTask; }
+        public Task ApplyMicDspAsync(MicDspSettings micSettings, CancellationToken cancellationToken = default) { TotalApplyCalls++; return Task.CompletedTask; }
+        public Task ApplyProfileAsync(UserProfile profile, CancellationToken cancellationToken = default) { TotalApplyCalls++; return Task.CompletedTask; }
     }
 
     private sealed class FakePrerequisitesChecker : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, true, @"C:\APO\rnnoise.dll", true, @"C:\svv.exe", []);
     }
 
     private sealed class SyncUiDispatcher : IUiDispatcher
@@ -417,7 +497,7 @@ public sealed class ShortcutDispatcherTests
         }
     }
 
-    private sealed class FakeHeadsetDriver(HeadsetCapabilities capabilities) : IHeadsetDriver, ISidetoneControl
+    private sealed class FakeHeadsetDriver(HeadsetCapabilities capabilities) : IHeadsetDriver, ISidetoneControl, IHardwareMicMuteMonitor
     {
         private int _sidetoneLevel = 50;
         public string DisplayName => "Fake Headset";
@@ -429,9 +509,12 @@ public sealed class ShortcutDispatcherTests
         public HeadsetConnectionState ConnectionState => HeadsetConnectionState.Connected;
         public SidetoneGainRange SidetoneGainRange => SidetoneGainRange.Cloud3WiredDefault;
         public bool LastSidetoneEnabled { get; private set; }
+        public bool? IsHardwareMicMuted { get; private set; }
         public event EventHandler<bool>? ConnectionChanged { add { } remove { } }
         public event EventHandler<HeadsetConnectionState>? ConnectionStateChanged { add { } remove { } }
         public event EventHandler<bool>? SidetoneEnabledChanged { add { } remove { } }
+        public event EventHandler<bool>? HardwareMicMuteChanged;
+        public void RaiseHardwareMicMute(bool muted) { IsHardwareMicMuted = muted; HardwareMicMuteChanged?.Invoke(this, muted); }
         public Task ConnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<bool> GetSidetoneEnabledAsync(CancellationToken cancellationToken = default) => Task.FromResult(LastSidetoneEnabled);

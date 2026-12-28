@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Ungenuity.Core.Interfaces;
@@ -18,9 +17,14 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
     private readonly IPeakMeterTimer _peakMeterTimer;
     private readonly TimeSpan _dspDebounceDelay;
     private readonly Lock _debounceGate = new();
+    private readonly Lock _muteWriteGate = new();
 
     private CancellationTokenSource? _dspDebounceCts;
     private string? _captureEndpointId;
+    private bool _muteWriteRunning;
+    private bool _hasPendingMuteWrite;
+    private string? _pendingMuteEndpointId;
+    private bool _pendingMuteValue;
     private bool _suppressEndpointWrites;
     private bool _suppressDspWrites;
     private bool _isMeterRequested;
@@ -49,7 +53,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
 
     public Action<string, string, bool>? StatusReporter { get; set; }
 
-    public Action<string>? ApoMissingReporter { get; set; }
+    public Action<string>? DspBackendMissingReporter { get; set; }
 
     [ObservableProperty]
     public partial double MicVolumePercent { get; set; }
@@ -140,7 +144,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
     public string MicMuteSourceNote => IsHardwareMicMuted
         ? "Muted on headset boom/button — unmute on the headset to transmit."
         : IsMicMuted
-            ? "Muted in Windows capture endpoint."
+            ? "Muted in system capture endpoint."
             : "Microphone input is live and unmuted.";
 
     public string HighPassStatusLabel => HighPassEnabled ? HighPassHzDisplay : "Off";
@@ -572,7 +576,7 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
                 }
             });
         }
-        catch (Exception ex) when (ex is COMException or InvalidCastException or InvalidOperationException or ObjectDisposedException)
+        catch (Exception ex) when (ex is AudioBackendException or InvalidCastException or InvalidOperationException or ObjectDisposedException)
         {
             _dispatcher.Invoke(() =>
             {
@@ -637,14 +641,15 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
 
         if (!result.Succeeded)
         {
-            if (result.IsApoMissing)
+            if (result.IsDspBackendMissing)
             {
-                _dispatcher.Invoke(() => ApoMissingReporter?.Invoke(result.RequiredFeatureName ?? "Microphone DSP"));
+                _dispatcher.Invoke(() => DspBackendMissingReporter?.Invoke(result.RequiredFeatureName ?? "Microphone DSP"));
             }
             else
             {
+                string backendName = string.IsNullOrWhiteSpace(result.DspBackendName) ? "Audio DSP" : result.DspBackendName;
                 ReportStatus(
-                    "Equalizer APO Write Failed",
+                    $"{backendName} Write Failed",
                     result.ErrorMessage ?? "Unable to write microphone DSP config.",
                     isError: true);
             }
@@ -657,21 +662,58 @@ public sealed partial class MicrophoneViewModel : ObservableObject, IDisposable
         {
             await _audioEndpointService.SetMasterVolumeAsync(endpointId, scalar).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or COMException or InvalidCastException or ObjectDisposedException)
+        catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
         {
             ReportStatus("Microphone Volume Error", ex.Message, isError: true);
         }
     }
 
-    private async Task SetMuteSafeAsync(string endpointId, bool muted)
+    private Task SetMuteSafeAsync(string endpointId, bool muted)
     {
-        try
+        lock (_muteWriteGate)
         {
-            await _audioEndpointService.SetMuteAsync(endpointId, muted).ConfigureAwait(false);
+            _pendingMuteEndpointId = endpointId;
+            _pendingMuteValue = muted;
+            _hasPendingMuteWrite = true;
+            if (_muteWriteRunning)
+            {
+                return Task.CompletedTask;
+            }
+
+            _muteWriteRunning = true;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or COMException or InvalidCastException or ObjectDisposedException)
+
+        return FlushMuteWritesAsync();
+    }
+
+    private async Task FlushMuteWritesAsync()
+    {
+        while (true)
         {
-            ReportStatus("Microphone Mute Error", ex.Message, isError: true);
+            string? endpointId;
+            bool muted;
+            lock (_muteWriteGate)
+            {
+                if (!_hasPendingMuteWrite || _disposed || string.IsNullOrWhiteSpace(_pendingMuteEndpointId))
+                {
+                    _hasPendingMuteWrite = false;
+                    _muteWriteRunning = false;
+                    return;
+                }
+
+                endpointId = _pendingMuteEndpointId;
+                muted = _pendingMuteValue;
+                _hasPendingMuteWrite = false;
+            }
+
+            try
+            {
+                await _audioEndpointService.SetMuteAsync(endpointId, muted).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
+            {
+                ReportStatus("Microphone Mute Error", ex.Message, isError: true);
+            }
         }
     }
 

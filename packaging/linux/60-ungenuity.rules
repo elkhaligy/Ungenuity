@@ -1,0 +1,19 @@
+# Ungenuity udev rules for non-root /dev/hidraw access to supported HyperX headsets.
+# Installed to /usr/lib/udev/rules.d/60-ungenuity.rules
+
+# HyperX Cloud III Wired (USB Dongle) - 0x03F0:0x089D
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="089d", MODE="0660", TAG+="uaccess"
+
+# HyperX Cloud III Wireless - 0x03F0:0x05B7 / 0x03F0:0x0C9D
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="05b7", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0c9d", MODE="0660", TAG+="uaccess"
+
+# HyperX Cloud III S Wireless - 0x03F0:0x06BE (rev. 1) / 0x03F0:0x02CC (rev. 2)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="06be", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="02cc", MODE="0660", TAG+="uaccess"
+
+# HyperX Cloud Alpha Wireless - 0x03F0:0x098D
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="098d", MODE="0660", TAG+="uaccess"
+
+# HyperX Cloud II Wireless (Kingston) - 0x0951:0x1718
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="1718", MODE="0660", TAG+="uaccess"

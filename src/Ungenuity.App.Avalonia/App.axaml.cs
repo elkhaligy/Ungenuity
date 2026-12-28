@@ -22,7 +22,9 @@ public sealed class App : Application
     private MainViewModel? _mainViewModel;
     private MainWindow? _mainWindow;
     private AvaloniaTrayService? _trayService;
-    private bool _isExiting;
+    private int _isExitingFlag;
+
+    private bool IsExiting => Volatile.Read(ref _isExitingFlag) != 0;
 
     internal static void SetSingleInstanceCoordinator(SingleInstanceCoordinator coordinator)
     {
@@ -108,6 +110,7 @@ public sealed class App : Application
 
             desktop.ShutdownRequested += OnDesktopShutdownRequested;
             desktop.Exit += OnDesktopExit;
+            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
             if (!options.StartMinimized)
             {
@@ -149,7 +152,7 @@ public sealed class App : Application
 
     private async Task RunPostShowInitializationAsync()
     {
-        if (_mainViewModel is null || _isExiting)
+        if (_mainViewModel is null || IsExiting)
         {
             return;
         }
@@ -176,14 +179,14 @@ public sealed class App : Application
 
     private void SurfaceStartupBanner(string title, string message)
     {
-        if (_mainViewModel is null || _isExiting)
+        if (_mainViewModel is null || IsExiting)
         {
             return;
         }
 
         Dispatcher.UIThread.Post(() =>
         {
-            if (_mainViewModel is null || _isExiting)
+            if (_mainViewModel is null || IsExiting)
             {
                 return;
             }
@@ -197,14 +200,14 @@ public sealed class App : Application
 
     private void BringWindowToFront()
     {
-        if (_isExiting)
+        if (IsExiting)
         {
             return;
         }
 
         void ActivateOnUi()
         {
-            if (_isExiting || _serviceProvider is null)
+            if (IsExiting || _serviceProvider is null)
             {
                 return;
             }
@@ -257,12 +260,21 @@ public sealed class App : Application
 
     private void OnDesktopExit(object? sender, ControlledApplicationLifetimeExitEventArgs e)
     {
-        if (_isExiting)
+        AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+        CleanupResourcesOnExit();
+    }
+
+    private void OnProcessExit(object? sender, EventArgs e)
+    {
+        CleanupResourcesOnExit();
+    }
+
+    private void CleanupResourcesOnExit()
+    {
+        if (Interlocked.Exchange(ref _isExitingFlag, 1) != 0)
         {
             return;
         }
-
-        _isExiting = true;
 
         _trayService?.Dispose();
         _trayService = null;

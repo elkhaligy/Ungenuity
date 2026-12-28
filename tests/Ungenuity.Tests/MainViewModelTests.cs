@@ -1,6 +1,4 @@
-using Ungenuity.App.Services;
-using Ungenuity.Audio.Windows.Dsp;
-using Ungenuity.Audio.Windows.Profiles;
+using Ungenuity.App.Avalonia.Services;
 using Ungenuity.Core.Capabilities;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
@@ -199,23 +197,6 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
-    public void TrayIconFactory_CreatesValidNonEmpty32x32Icon()
-    {
-        using System.Drawing.Icon icon = TrayIconFactory.CreateTrayIcon();
-        Assert.Equal(32, icon.Width);
-        Assert.Equal(32, icon.Height);
-
-        System.Windows.Media.ImageSource windowIcon = TrayIconFactory.CreateWindowIcon();
-        Assert.True(windowIcon.IsFrozen);
-        Assert.Equal(32.0, windowIcon.Width, 0.5);
-        Assert.Equal(32.0, windowIcon.Height, 0.5);
-
-        var frame = Assert.IsAssignableFrom<System.Windows.Media.Imaging.BitmapFrame>(windowIcon);
-        Assert.NotNull(frame.Decoder);
-        Assert.Equal(5, frame.Decoder.Frames.Count);
-    }
-
-    [Fact]
     public async Task SetSidetonePresetCommand_UpdatesPercentDbAndHardwareLevel()
     {
         using var harness = new TestHarness(
@@ -336,94 +317,11 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
-    public void SingleInstanceGuard_WhenPrimaryAcknowledges_SecondaryReceivesTrueAck()
-    {
-        string suffix = Guid.NewGuid().ToString("N");
-        string mutexName = $@"Local\Ungenuity.TestMutex.{suffix}";
-        string activateName = $@"Local\Ungenuity.TestActivate.{suffix}";
-        string ackName = $@"Local\Ungenuity.TestAck.{suffix}";
-
-        using var primary = new SingleInstanceGuard(mutexName, activateName, ackName);
-        Assert.True(primary.IsPrimaryInstance);
-
-        bool callbackInvoked = false;
-        primary.StartListening(() =>
-        {
-            callbackInvoked = true;
-            return true;
-        });
-
-        bool secondaryIsPrimary = true;
-        bool acknowledged = false;
-        Exception? threadError = null;
-
-        var secondaryThread = new Thread(() =>
-        {
-            try
-            {
-                using var secondary = new SingleInstanceGuard(mutexName, activateName, ackName);
-                secondaryIsPrimary = secondary.IsPrimaryInstance;
-                acknowledged = secondary.TrySignalPrimaryAndWaitForAck(TimeSpan.FromSeconds(2));
-            }
-            catch (Exception ex)
-            {
-                threadError = ex;
-            }
-        });
-
-        secondaryThread.Start();
-        Assert.True(secondaryThread.Join(TimeSpan.FromSeconds(5)));
-        Assert.Null(threadError);
-        Assert.False(secondaryIsPrimary);
-        Assert.True(acknowledged);
-        Assert.True(callbackInvoked);
-    }
-
-    [Fact]
-    public void SingleInstanceGuard_WhenPrimaryDoesNotAcknowledge_SecondaryTimesOutAndCanFallback()
-    {
-        string suffix = Guid.NewGuid().ToString("N");
-        string mutexName = $@"Local\Ungenuity.TestMutex.{suffix}";
-        string activateName = $@"Local\Ungenuity.TestActivate.{suffix}";
-        string ackName = $@"Local\Ungenuity.TestAck.{suffix}";
-
-        // Simulate a hung/zombie primary holding the mutex without starting/acknowledging listener.
-        using var zombiePrimary = new SingleInstanceGuard(mutexName, activateName, ackName);
-        Assert.True(zombiePrimary.IsPrimaryInstance);
-
-        bool secondaryIsPrimary = true;
-        bool acknowledged = true;
-        Exception? threadError = null;
-
-        var secondaryThread = new Thread(() =>
-        {
-            try
-            {
-                using var secondary = new SingleInstanceGuard(mutexName, activateName, ackName);
-                secondaryIsPrimary = secondary.IsPrimaryInstance;
-                acknowledged = secondary.TrySignalPrimaryAndWaitForAck(TimeSpan.FromMilliseconds(100));
-            }
-            catch (Exception ex)
-            {
-                threadError = ex;
-            }
-        });
-
-        secondaryThread.Start();
-        Assert.True(secondaryThread.Join(TimeSpan.FromSeconds(5)));
-        Assert.Null(threadError);
-        Assert.False(secondaryIsPrimary);
-        Assert.False(acknowledged);
-    }
-
-    [Fact]
     public async Task BrandingAndAppIdentity_UseUngenuityPathsAndKernelNames()
     {
         string expectedLogSuffix = Path.Combine("Ungenuity", "startup.log");
         Assert.EndsWith(expectedLogSuffix, StartupLogger.DefaultLogPath, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(@"Local\Ungenuity.SingleInstance.Mutex", SingleInstanceGuard.MutexName);
-        Assert.Equal(@"Local\Ungenuity.SingleInstance.ActivateEvent", SingleInstanceGuard.ActivateEventName);
-        Assert.Equal(@"Local\Ungenuity.SingleInstance.AckEvent", SingleInstanceGuard.AckEventName);
+        Assert.Equal("Ungenuity.SingleInstance", SingleInstanceCoordinator.DefaultChannelName);
 
         using var harness = new TestHarness(HeadsetCapabilities.SidetoneToggle);
         Assert.StartsWith("Ungenuity", harness.MainViewModel.TrayToolTip, StringComparison.Ordinal);
@@ -620,136 +518,6 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
-    public async Task EqBypass_PersistsAcrossRestartReconnectAndProfileSwitching()
-    {
-        string tempRoot = Path.Combine(
-            Path.GetTempPath(),
-            "UngenuityTests",
-            $"EqBypassRoundTrip_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempRoot);
-
-        try
-        {
-            string profilesPath = Path.Combine(tempRoot, "profiles.json");
-            string apoRoot = Path.Combine(tempRoot, "EqualizerAPO");
-            string expectedFlatBands = string.Join(
-                "; ",
-                EqProfile.DefaultBandFrequenciesHz.Select(f => $"{EqualizerApoConfigWriter.FormatInvariant(f)} 0"));
-
-            // Instance 1: enable EQ Bypass on a non-flat profile and save.
-            var store1 = new JsonProfileStore(profilesPath);
-            var apoWriter1 = new EqualizerApoConfigWriter(apoRoot);
-            using (var harness1 = new TestHarness(
-                HeadsetCapabilities.SidetoneToggle | HeadsetCapabilities.SidetoneLevel,
-                profileStore: store1,
-                dspWriter: apoWriter1))
-            {
-                await harness1.MainViewModel.InitializeAsync();
-                await harness1.MainViewModel.SelectProfileByIdAsync("competitive-fps");
-                await WaitUntilAsync(() =>
-                    TryReadAllText(apoWriter1.PlaybackConfigPath)?.Contains("4000 4;", StringComparison.Ordinal) == true,
-                    timeoutMs: 5000);
-
-                Assert.False(harness1.MainViewModel.AudioEq.IsEqBypassed);
-                Assert.False(harness1.MainViewModel.HasUnsavedChanges);
-
-                harness1.MainViewModel.AudioEq.IsEqBypassed = true;
-                Assert.True(harness1.MainViewModel.HasUnsavedChanges);
-                Assert.Equal(0.0, harness1.MainViewModel.AudioEq.EffectivePreampDb);
-
-                await WaitUntilAsync(() =>
-                    TryReadAllText(apoWriter1.PlaybackConfigPath)?.Contains($"GraphicEQ: {expectedFlatBands}\r\n", StringComparison.Ordinal) == true,
-                    timeoutMs: 5000);
-
-                string playbackBeforeSave = await File.ReadAllTextAsync(apoWriter1.PlaybackConfigPath);
-                Assert.Contains("Preamp: 0 dB\r\n", playbackBeforeSave, StringComparison.Ordinal);
-
-                await harness1.MainViewModel.SaveProfileCommand.ExecuteAsync(null);
-                Assert.False(harness1.MainViewModel.HasUnsavedChanges);
-                Assert.True(harness1.MainViewModel.SelectedProfile?.EqBypassed);
-            }
-
-            string persistedJson = await File.ReadAllTextAsync(profilesPath);
-            Assert.Contains("\"eqBypassed\": true", persistedJson, StringComparison.OrdinalIgnoreCase);
-
-            // Instance 2 (fresh restart): reload from disk and verify startup keeps Bypass == true and APO flat.
-            var store2 = new JsonProfileStore(profilesPath);
-            var apoWriter2 = new EqualizerApoConfigWriter(apoRoot);
-            using (var harness2 = new TestHarness(
-                HeadsetCapabilities.SidetoneToggle | HeadsetCapabilities.SidetoneLevel,
-                profileStore: store2,
-                dspWriter: apoWriter2))
-            {
-                await harness2.MainViewModel.InitializeAsync();
-
-                Assert.Equal("competitive-fps", harness2.MainViewModel.SelectedProfile?.Id);
-                Assert.True(harness2.MainViewModel.SelectedProfile?.EqBypassed);
-                Assert.True(harness2.MainViewModel.AudioEq.IsEqBypassed);
-                Assert.False(harness2.MainViewModel.HasUnsavedChanges);
-                Assert.Equal(0.0, harness2.MainViewModel.AudioEq.EffectivePreampDb);
-                // Underlying band gains remain preserved even while bypassed.
-                EqBandViewModel band4k = Assert.Single(harness2.MainViewModel.AudioEq.Bands, b => Math.Abs(b.FrequencyHz - 4000) < 0.01);
-                Assert.Equal(4.0, band4k.GainDb);
-
-                string playbackAfterRestart = await File.ReadAllTextAsync(apoWriter2.PlaybackConfigPath);
-                Assert.Contains("Preamp: 0 dB\r\n", playbackAfterRestart, StringComparison.Ordinal);
-                Assert.Contains($"GraphicEQ: {expectedFlatBands}\r\n", playbackAfterRestart, StringComparison.Ordinal);
-
-                // USB disconnect & reconnect preserves Bypass == true and keeps Equalizer APO flat.
-                File.WriteAllText(apoWriter2.PlaybackConfigPath, "STALE");
-                harness2.Driver.SimulateConnectionChanged(false);
-                harness2.Driver.SimulateConnectionChanged(true);
-
-                await WaitUntilAsync(() =>
-                    TryReadAllText(apoWriter2.PlaybackConfigPath)?.Contains($"GraphicEQ: {expectedFlatBands}\r\n", StringComparison.Ordinal) == true,
-                    timeoutMs: 5000);
-
-                Assert.True(harness2.MainViewModel.AudioEq.IsEqBypassed);
-                string playbackAfterReconnect = await File.ReadAllTextAsync(apoWriter2.PlaybackConfigPath);
-                Assert.Contains("Preamp: 0 dB\r\n", playbackAfterReconnect, StringComparison.Ordinal);
-
-                // Switching to a non-bypassed profile restores active EQ filters; switching back restores Bypass == true.
-                await harness2.MainViewModel.SelectProfileByIdAsync("music");
-                await WaitUntilAsync(() =>
-                    !harness2.MainViewModel.AudioEq.IsEqBypassed &&
-                    TryReadAllText(apoWriter2.PlaybackConfigPath)?.Contains("64 3;", StringComparison.Ordinal) == true,
-                    timeoutMs: 5000);
-                Assert.False(harness2.MainViewModel.AudioEq.IsEqBypassed);
-
-                await harness2.MainViewModel.SelectProfileByIdAsync("competitive-fps");
-                await WaitUntilAsync(() =>
-                    harness2.MainViewModel.AudioEq.IsEqBypassed &&
-                    TryReadAllText(apoWriter2.PlaybackConfigPath)?.Contains($"GraphicEQ: {expectedFlatBands}\r\n", StringComparison.Ordinal) == true,
-                    timeoutMs: 5000);
-                Assert.True(harness2.MainViewModel.AudioEq.IsEqBypassed);
-
-                // Duplicate preserves EqBypassed == true; New and Reset clear EqBypassed to false.
-                await harness2.MainViewModel.DuplicateProfileCommand.ExecuteAsync(null);
-                Assert.True(harness2.MainViewModel.AudioEq.IsEqBypassed);
-                Assert.True(harness2.MainViewModel.SelectedProfile?.EqBypassed);
-
-                await harness2.MainViewModel.NewProfileCommand.ExecuteAsync(null);
-                Assert.False(harness2.MainViewModel.AudioEq.IsEqBypassed);
-                Assert.False(harness2.MainViewModel.SelectedProfile?.EqBypassed);
-
-                await harness2.MainViewModel.SelectProfileByIdAsync("competitive-fps");
-                await WaitUntilAsync(() => harness2.MainViewModel.AudioEq.IsEqBypassed);
-                await harness2.MainViewModel.ResetProfileCommand.ExecuteAsync(null);
-                Assert.False(harness2.MainViewModel.AudioEq.IsEqBypassed);
-                Assert.False(harness2.MainViewModel.SelectedProfile?.EqBypassed);
-                Assert.False(harness2.MainViewModel.HasUnsavedChanges);
-            }
-        }
-        finally
-        {
-            if (Directory.Exists(tempRoot))
-            {
-                Directory.Delete(tempRoot, recursive: true);
-            }
-        }
-    }
-
-    [Fact]
     public async Task EqBypass_WirelessWakeAndHardwareEq_PreserveBypassedFlatState()
     {
         var wirelessDriver = new FakeWirelessDriver(HeadsetAudioTarget.Cloud3SWireless)
@@ -887,18 +655,6 @@ public sealed class MainViewModelTests
         Assert.Equal(alphaPlayback, call.ResolvedPlaybackAtCall);
     }
 
-    private static string? TryReadAllText(string path)
-    {
-        try
-        {
-            return File.Exists(path) ? File.ReadAllText(path) : null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-    }
-
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -1013,14 +769,18 @@ public sealed class MainViewModelTests
     {
         public AudioDiagnosticStatus Check() =>
             new(
-                IsEqualizerApoInstalled: true,
-                EqualizerApoInstallPath: @"C:\Program Files\EqualizerAPO",
-                HasMasterConfigIncludes: true,
-                IsRnNoisePluginInstalled: true,
-                RnNoisePluginPath: @"C:\Program Files\EqualizerAPO\VSTPlugins\rnnoise_mono.dll",
-                IsSoundVolumeViewAvailable: true,
-                SoundVolumeViewPath: @"C:\Tools\SoundVolumeView.exe",
-                Warnings: []);
+                DspBackendName: "Equalizer APO",
+                IsDspBackendReady: true,
+                DspBackendPath: @"C:\Program Files\EqualizerAPO",
+                HasDspConfigLinked: true,
+                IsMicNoiseSuppressionReady: true,
+                MicNoiseSuppressionPluginPath: @"C:\Program Files\EqualizerAPO\VSTPlugins\rnnoise_mono.dll",
+                IsSpatialToolAvailable: true,
+                SpatialToolPath: @"C:\Tools\SoundVolumeView.exe",
+                Warnings: [])
+            {
+                DspBackendShortName = "APO",
+            };
     }
 
     private sealed class MockAudioEndpointService : IAudioEndpointService

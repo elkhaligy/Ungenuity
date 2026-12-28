@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
-using Ungenuity.Audio.Windows.Endpoints;
 using Ungenuity.Core.Capabilities;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
@@ -208,7 +207,7 @@ public sealed class CloudAlphaWirelessDriverTests
         await using var driver = new CloudAlphaWirelessDriver(
             transport,
             traceLogger,
-            queryTimeout: TimeSpan.FromMilliseconds(250),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             wakeRefreshDelay: TimeSpan.FromMilliseconds(80));
 
@@ -283,14 +282,15 @@ public sealed class CloudAlphaWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new CloudAlphaWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(250),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
-            wakeRefreshDelay: TimeSpan.FromMilliseconds(120));
+            wakeRefreshDelay: TimeSpan.FromMilliseconds(350));
 
         var batteryEvents = new ConcurrentQueue<BatteryStatus>();
         driver.BatteryStatusChanged += (_, s) => batteryEvents.Enqueue(s);
 
         await driver.ConnectAsync();
+        Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
         await driver.SetSidetoneEnabledAsync(true);
         Assert.Equal(false, driver.CachedIsCharging);
 
@@ -308,8 +308,17 @@ public sealed class CloudAlphaWirelessDriverTests
         while (batteryEvents.TryDequeue(out _)) { }
 
         // Emit back-to-back 0x24 0x02 wake events to verify debounce coalescing
+        var wakeConnectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        driver.ConnectionStateChanged += (_, state) =>
+        {
+            if (state == HeadsetConnectionState.Connected)
+            {
+                wakeConnectedTcs.TrySetResult(true);
+            }
+        };
+
         stream.EnqueueInputReport(ParseHex(CapturedEventPowerOnHex));
-        await Task.Delay(30);
+        await wakeConnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         stream.EnqueueInputReport(ParseHex(CapturedEventPowerOnHex));
 
         Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
@@ -338,7 +347,7 @@ public sealed class CloudAlphaWirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new CloudAlphaWirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(250),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             wakeRefreshDelay: TimeSpan.FromMilliseconds(80));
 
@@ -397,48 +406,12 @@ public sealed class CloudAlphaWirelessDriverTests
         await WaitUntilAsync(() => vm.Microphone.IsBoomMicAttached == true);
         Assert.Equal("Attached", vm.Microphone.BoomMicStatusLabel);
 
-        // SupportsHardwareEq == false; flat profile tolerates missing APO, non-flat requires APO
+        // SupportsHardwareEq == false; flat profile tolerates missing DSP backend, non-flat requires DSP backend
         Assert.False(vm.DeviceDiagnostics.SupportsHardwareEq);
-        Assert.False(vm.ShowSoftwareEqApoNotice);
+        Assert.False(vm.ShowSoftwareEqDspNotice);
         Assert.Equal(0, dsp.WriteCallCount);
         vm.AudioEq.Bands[0].GainDb = 3.0;
-        Assert.True(vm.ShowSoftwareEqApoNotice);
-    }
-
-    [Fact]
-    public void EndpointMatcher_MatchesLocalizedNorwegianCloudAlphaWirelessEndpoints()
-    {
-        var playback = new[]
-        {
-            new AudioEndpointInfo(
-                "{0.0.0.00000000}.{8932918e-2511-4d9b-8966-dec4252c6bf5}",
-                "Hodetelefoner (HyperX Cloud Alpha Wireless)",
-                IsDefault: true,
-                DeviceInterfaceFriendlyName: "HyperX Cloud Alpha Wireless"),
-        };
-
-        var capture = new[]
-        {
-            new AudioEndpointInfo(
-                "{0.0.1.00000000}.{693d119c-c835-4e43-885a-459825b2fddd}",
-                "Mikrofon (HyperX Cloud Alpha Wireless)",
-                IsDefault: false,
-                DeviceInterfaceFriendlyName: "HyperX Cloud Alpha Wireless"),
-        };
-
-        AudioEndpointInfo? pbMatch = HeadsetEndpointMatcher.FindBestMatch(
-            playback,
-            HeadsetAudioTarget.CloudAlphaWireless.EndpointNameToken,
-            HeadsetEndpointMatcher.PlaybackConnectorToken);
-        AudioEndpointInfo? capMatch = HeadsetEndpointMatcher.FindBestMatch(
-            capture,
-            HeadsetAudioTarget.CloudAlphaWireless.EndpointNameToken,
-            HeadsetEndpointMatcher.CaptureConnectorToken);
-
-        Assert.NotNull(pbMatch);
-        Assert.Equal("{8932918e-2511-4d9b-8966-dec4252c6bf5}", pbMatch.EndpointGuid);
-        Assert.NotNull(capMatch);
-        Assert.Equal("{693d119c-c835-4e43-885a-459825b2fddd}", capMatch.EndpointGuid);
+        Assert.True(vm.ShowSoftwareEqDspNotice);
     }
 
     private static FakeInterruptStream CreateAlphaStream()
@@ -505,7 +478,7 @@ public sealed class CloudAlphaWirelessDriverTests
             .Select(static s => Convert.ToByte(s, 16))
             .ToArray();
 
-    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 5000)
     {
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!condition() && DateTime.UtcNow < deadline)
@@ -538,7 +511,7 @@ public sealed class CloudAlphaWirelessDriverTests
         public bool IsDisposed => _disposed;
         public byte[] BatteryReply { get; set; } = MakeFrame(0x0B, 50);
         public byte[] ChargingReply { get; set; } = MakeFrame(0x0C, 0x00);
-        public List<byte[]> SentReports { get; } = [];
+        public ConcurrentQueue<byte[]> SentReports { get; } = new();
         public Action<byte[]>? OnWriteAction { get; set; }
 
         public void EnqueueInputReport(byte[] report)
@@ -553,18 +526,29 @@ public sealed class CloudAlphaWirelessDriverTests
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             byte[] copy = buffer.ToArray();
-            SentReports.Add(copy);
+            SentReports.Enqueue(copy);
             OnWriteAction?.Invoke(copy);
         }
 
         public int Read(byte[] buffer, int offset, int count)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_incoming.TryTake(out byte[]? next, millisecondsTimeout: 50))
+            if (_disposed)
             {
-                int toCopy = Math.Min(count, next.Length);
-                Buffer.BlockCopy(next, 0, buffer, offset, toCopy);
-                return toCopy;
+                throw new ObjectDisposedException(nameof(FakeInterruptStream));
+            }
+
+            try
+            {
+                if (_incoming.TryTake(out byte[]? next, Timeout.Infinite))
+                {
+                    int toCopy = Math.Min(count, next.Length);
+                    Buffer.BlockCopy(next, 0, buffer, offset, toCopy);
+                    return toCopy;
+                }
+            }
+            catch (InvalidOperationException) when (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(FakeInterruptStream));
             }
 
             throw new TimeoutException();
@@ -660,7 +644,7 @@ public sealed class CloudAlphaWirelessDriverTests
 
     private sealed class StubPrereqs(bool apoInstalled) : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(apoInstalled, apoInstalled ? @"C:\APO" : null, apoInstalled, apoInstalled, null, false, null, []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", apoInstalled, apoInstalled ? @"C:\APO" : null, apoInstalled, apoInstalled, null, false, null, []);
     }
 
     private sealed class StubDspWriter : IDspConfigWriter

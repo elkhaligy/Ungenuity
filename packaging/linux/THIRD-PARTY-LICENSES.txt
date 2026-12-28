@@ -1,0 +1,61 @@
+Ungenuity Third-Party Licenses and Notices (Linux Packages)
+=============================================================
+
+1. Ungenuity
+------------
+Copyright (c) Omar Afifi and Ungenuity contributors
+Source:  https://github.com/omarafifi-1/Ungenuity
+License: GNU General Public License v3.0 (GPL-3.0)
+         Full license text installed at /usr/share/doc/ungenuity/LICENSE
+
+Note: Ungenuity is distributed under the GNU General Public License v3.0
+(GPL-3.0-only). If any accompanying documentation mentions MIT licensing for
+Ungenuity itself, the repository root LICENCE file (GPL-3.0) governs.
+
+
+2. Bundled RNNoise LADSPA Plugin (/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so)
+---------------------------------------------------------------------------------
+Component:        noise-suppression-for-voice (librnnoise_ladspa.so)
+Version / Tag:    v1.22
+Upstream Source:  https://github.com/werman/noise-suppression-for-voice
+Release Archive:  https://github.com/werman/noise-suppression-for-voice/releases/download/v1.22/linux-rnnoise.zip
+SHA-256:          df97df45a4ce81709ec20db75d3f771e4fcad33c5b863d1c29a87e9a49f186aa
+License:          GNU General Public License v3.0 (GPL-3.0-only)
+
+The bundled librnnoise_ladspa.so binary is an unmodified copy extracted from the
+official v1.22 release of werman/noise-suppression-for-voice and is installed
+into the application-private directory /usr/lib/ungenuity/ladspa/ so it does
+not conflict with distribution-packaged noise-suppression-for-voice files under
+/usr/lib/ladspa/.
+
+Corresponding source code is available at:
+  https://github.com/werman/noise-suppression-for-voice/releases/tag/v1.22
+
+noise-suppression-for-voice incorporates RNNoise by Xiph.Org Foundation
+(BSD-3-Clause): https://gitlab.xiph.org/xiph/rnnoise
+
+
+3. Bundled .NET Libraries & Assets
+----------------------------------
+- Avalonia UI (Avalonia, Avalonia.Desktop, Avalonia.Themes.Fluent,
+  Avalonia.Fonts.Inter) — MIT License
+  https://github.com/AvaloniaUI/Avalonia
+- HidSharp — Apache License 2.0
+  https://www.zer7.com/software/hidsharp
+- CommunityToolkit.Mvvm — MIT License
+  https://github.com/CommunityToolkit/dotnet
+- Microsoft.Extensions.DependencyInjection & .NET Runtime — MIT License
+  https://github.com/dotnet/runtime
+- JetBrains Mono Font — SIL Open Font License 1.1 (OFL-1.1)
+  https://github.com/JetBrains/JetBrainsMono
+
+
+4. Community HID Protocol Attribution
+-------------------------------------
+USB HID protocol constants in Ungenuity incorporate community reverse
+engineering from:
+- HyperHeadset (MIT): https://github.com/LennardKittner/HyperHeadset
+- HyperXWM (MIT): https://github.com/Icosane/HyperXWM
+- HaloBattery (MIT): https://github.com/HeyOkay/HaloBattery
+- cloud3s-web-control (MIT / Public Domain): https://github.com/nicolai-b/cloud3s-web-control
+- HeadsetControl #486: https://github.com/Sapd/HeadsetControl/issues/486

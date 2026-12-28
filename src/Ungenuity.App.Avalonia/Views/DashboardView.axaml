@@ -197,11 +197,11 @@
               <TextBlock Grid.Column="0"
                          Classes="muted-text"
                          VerticalAlignment="Center"
-                         Text="APO Dependency" />
+                         Text="{Binding SpatialDspDependencyLabel}" />
               <TextBlock Grid.Column="1"
                          Classes="metric-sm"
                          VerticalAlignment="Center"
-                         Text="{Binding SpatialApoStatusLabel}" />
+                         Text="{Binding SpatialDspStatusLabel}" />
             </Grid>
           </Border>
 
@@ -211,11 +211,11 @@
               <TextBlock Grid.Column="0"
                          Classes="muted-text"
                          VerticalAlignment="Center"
-                         Text="APO Dependency" />
+                         Text="{Binding SpatialDspDependencyLabel}" />
               <TextBlock Grid.Column="1"
                          Classes="metric-sm"
                          VerticalAlignment="Center"
-                         Text="{Binding SpatialApoStatusLabel}" />
+                         Text="{Binding SpatialDspStatusLabel}" />
             </Grid>
           </Border>
 
@@ -393,7 +393,7 @@
                 BorderThickness="0,0,0,1"
                 Padding="0,8">
           <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Grid.Column="0" Classes="muted-text" VerticalAlignment="Center" Text="Equalizer APO" />
+            <TextBlock Grid.Column="0" Classes="muted-text" VerticalAlignment="Center" Text="{Binding DeviceDiagnostics.DspBackendName}" />
             <TextBlock Grid.Column="1" Classes="metric-sm" VerticalAlignment="Center" Text="{Binding EqStatusLabel}" />
           </Grid>
         </Border>

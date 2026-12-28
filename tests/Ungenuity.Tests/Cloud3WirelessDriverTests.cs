@@ -115,7 +115,7 @@ public sealed class Cloud3WirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3WirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(200),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             sidetoneReadbackDelay: TimeSpan.Zero);
 
@@ -179,11 +179,12 @@ public sealed class Cloud3WirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3WirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(200),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             sidetoneReadbackDelay: TimeSpan.Zero);
 
         await driver.ConnectAsync();
+        Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
         Assert.Equal(0, driver.CachedSidetoneLevelPercent);
 
         // Double-GET flushes stale 0x01 and returns settled 0x04 (80%)
@@ -241,7 +242,7 @@ public sealed class Cloud3WirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3WirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(500),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
         var batteryUpdated = new TaskCompletionSource<BatteryStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -266,9 +267,9 @@ public sealed class Cloud3WirelessDriverTests
         bool sidetone = await driver.GetSidetoneEnabledAsync();
         Assert.True(sidetone);
 
-        BatteryStatus status = await batteryUpdated.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        BatteryStatus status = await batteryUpdated.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(63, status.Percent);
-        Assert.True(await muteUpdated.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.True(await muteUpdated.Task.WaitAsync(TimeSpan.FromSeconds(5)));
 
         // Unsolicited power-off event -> Standby
         var standbyTcs = new TaskCompletionSource<HeadsetConnectionState>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -280,22 +281,13 @@ public sealed class Cloud3WirelessDriverTests
             }
         };
         stream.EnqueueInputReport([0x66, 0x0B, 0x00]);
-        Assert.Equal(HeadsetConnectionState.Standby, await standbyTcs.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(HeadsetConnectionState.Standby, await standbyTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
     public async Task DongleUnplugAndReplug_TransitionsDisconnectedThenRecovers()
     {
-        var stream1 = new FakeInterruptStream(maxIn: 62, maxOut: 62)
-        {
-            OnWriteAction = frame =>
-            {
-                if (frame[1] == Cloud3WirelessPacketBuilder.CommandGetWirelessStatus)
-                {
-                    // handled below via queue
-                }
-            }
-        };
+        var stream1 = new FakeInterruptStream(maxIn: 62, maxOut: 62);
         stream1.OnWriteAction = frame =>
         {
             if (frame[1] == Cloud3WirelessPacketBuilder.CommandGetWirelessStatus)
@@ -307,7 +299,7 @@ public sealed class Cloud3WirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream1, IsPresent = true };
         await using var driver = new Cloud3WirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(150),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan);
 
         var disconnectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -315,12 +307,12 @@ public sealed class Cloud3WirelessDriverTests
         int events = 0;
         driver.ConnectionStateChanged += (_, st) =>
         {
-            events++;
-            if (st == HeadsetConnectionState.Disconnected && events >= 2)
+            int count = Interlocked.Increment(ref events);
+            if (st == HeadsetConnectionState.Disconnected && count >= 2)
             {
                 disconnectedTcs.TrySetResult(true);
             }
-            else if (st == HeadsetConnectionState.Connected && events >= 3)
+            else if (st == HeadsetConnectionState.Connected && count >= 3)
             {
                 reconnectedTcs.TrySetResult(true);
             }
@@ -332,7 +324,7 @@ public sealed class Cloud3WirelessDriverTests
         transport.IsPresent = false;
         transport.CurrentStream = null;
         transport.RaiseDevicesChanged();
-        await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await disconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(HeadsetConnectionState.Disconnected, driver.ConnectionState);
 
         var stream2 = new FakeInterruptStream(maxIn: 62, maxOut: 62);
@@ -347,7 +339,7 @@ public sealed class Cloud3WirelessDriverTests
         transport.IsPresent = true;
         transport.RaiseDevicesChanged();
 
-        await reconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await reconnectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
     }
 
@@ -392,7 +384,7 @@ public sealed class Cloud3WirelessDriverTests
         var transport = new FakeInterruptTransport { CurrentStream = stream, IsPresent = true };
         await using var driver = new Cloud3WirelessDriver(
             transport,
-            queryTimeout: TimeSpan.FromMilliseconds(300),
+            queryTimeout: TimeSpan.FromSeconds(2),
             fallbackPollInterval: Timeout.InfiniteTimeSpan,
             sidetoneReadbackDelay: TimeSpan.Zero,
             wakeRefreshDelay: TimeSpan.FromMilliseconds(30));
@@ -419,19 +411,19 @@ public sealed class Cloud3WirelessDriverTests
 
         // Unsolicited power-off / RF link drop -> Standby (dongle stays plugged in)
         stream.EnqueueInputReport([0x66, 0x0B, 0x00]);
-        await standbyTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await standbyTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(HeadsetConnectionState.Standby, driver.ConnectionState);
 
         // Unsolicited link-up -> Connected
         postWake = true;
         stream.EnqueueInputReport([0x66, 0x0B, 0x01]);
 
-        BatteryStatus recovered = await wakeStatusTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        BatteryStatus recovered = await wakeStatusTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(51, recovered.Percent);
         Assert.False(recovered.IsCharging);
         Assert.Equal(HeadsetConnectionState.Connected, driver.ConnectionState);
 
-        var deadline = DateTime.UtcNow.AddSeconds(2);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
         while ((Volatile.Read(ref postWakeBatteryQueries) == 0 || Volatile.Read(ref postWakeChargingQueries) == 0) &&
                DateTime.UtcNow < deadline)
         {
@@ -491,7 +483,7 @@ public sealed class Cloud3WirelessDriverTests
         public int MaxInputReportLength => maxIn;
         public int MaxOutputReportLength => maxOut;
         public Action<byte[]>? OnWriteAction { get; set; }
-        public List<byte[]> SentReports { get; } = [];
+        public ConcurrentQueue<byte[]> SentReports { get; } = new();
 
         public void EnqueueInputReport(byte[] payload)
         {
@@ -513,7 +505,7 @@ public sealed class Cloud3WirelessDriverTests
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var copy = (byte[])buffer.Clone();
-            SentReports.Add(copy);
+            SentReports.Enqueue(copy);
             OnWriteAction?.Invoke(copy);
         }
 

@@ -145,21 +145,67 @@ public sealed class HidInterruptSessionTests
     [Fact]
     public async Task DisposeAsync_WhenReadThrowsDuringTeardown_DoesNotInvokeStreamFaulted()
     {
+        var readEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stream = new FakeInterruptStream(maxIn: 16, maxOut: 16)
         {
             ThrowIoExceptionOnDisposeUnblock = true,
+            OnReadEntered = () => readEntered.TrySetResult(),
         };
         var session = new HidInterruptSession(stream);
 
         bool faulted = false;
         session.StreamFaulted += (_, _) => faulted = true;
 
-        // Give the reader loop a moment to block inside Read().
-        await Task.Delay(30);
+        await readEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await session.DisposeAsync();
 
         Assert.False(faulted);
         Assert.True(stream.IsDisposed);
+    }
+
+    [Fact]
+    public async Task ManyConcurrentSessions_DoNotStarveThreadPoolAndCompleteQueriesPromptly()
+    {
+        const int sessionCount = 16;
+        var sessions = new List<HidInterruptSession>(sessionCount);
+
+        try
+        {
+            for (int i = 0; i < sessionCount; i++)
+            {
+                byte tag = (byte)(i + 1);
+                var stream = new FakeInterruptStream(maxIn: 16, maxOut: 16);
+                stream.OnWriteAction = frame => stream.EnqueueInputReport([frame[0], tag]);
+                sessions.Add(new HidInterruptSession(stream, deviceLabel: $"Stress-{i}"));
+            }
+
+            Task<bool> threadPoolProbe = Task.Run(static () => true);
+            Assert.True(await threadPoolProbe.WaitAsync(TimeSpan.FromSeconds(2)));
+
+            Task<byte[]>[] queries = sessions
+                .Select((s, i) =>
+                {
+                    byte tag = (byte)(i + 1);
+                    return s.QueryAsync(
+                        [0x21, tag],
+                        p => p.Length >= 2 && p.Span[1] == tag,
+                        TimeSpan.FromSeconds(2));
+                })
+                .ToArray();
+
+            byte[][] replies = await Task.WhenAll(queries);
+            for (int i = 0; i < sessionCount; i++)
+            {
+                Assert.Equal((byte)(i + 1), replies[i][1]);
+            }
+        }
+        finally
+        {
+            foreach (HidInterruptSession session in sessions)
+            {
+                await session.DisposeAsync();
+            }
+        }
     }
 
     private sealed class FakeInterruptStream(int maxIn, int maxOut) : IHidInterruptStream
@@ -172,6 +218,7 @@ public sealed class HidInterruptSessionTests
         public int MaxOutputReportLength => maxOut;
         public bool IsDisposed => _disposed;
         public bool ThrowIoExceptionOnDisposeUnblock { get; set; }
+        public Action? OnReadEntered { get; set; }
         public Action<byte[]>? OnWriteAction { get; set; }
         public List<byte[]> SentReports { get; } = [];
 
@@ -201,6 +248,7 @@ public sealed class HidInterruptSessionTests
 
         public int Read(byte[] buffer, int offset, int count)
         {
+            OnReadEntered?.Invoke();
             if (_disposed)
             {
                 throw ThrowIoExceptionOnDisposeUnblock

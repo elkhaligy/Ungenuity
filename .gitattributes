@@ -1,0 +1,7 @@
+
+# Enforce LF for Linux packaging scripts and metadata on all platforms
+packaging/linux/*.desktop text eol=lf
+packaging/linux/*.rules text eol=lf
+packaging/linux/*.sh text eol=lf
+packaging/linux/*.yaml text eol=lf
+packaging/linux/*.txt text eol=lf

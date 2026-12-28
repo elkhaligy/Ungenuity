@@ -1,8 +1,8 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
-using Ungenuity.Audio.Windows.Spatial;
 using Ungenuity.Core.Interfaces;
+using Ungenuity.Core.Models;
 using Ungenuity.Hardware.Hid.Registry;
 using Ungenuity.Presentation.ViewModels;
 
@@ -10,14 +10,6 @@ namespace Ungenuity.Tests.Architecture;
 
 public sealed class RepositoryInvariantsTests
 {
-    private static readonly string[] ForbiddenWpfAssemblies =
-    [
-        "PresentationFramework",
-        "PresentationCore",
-        "WindowsBase",
-        "System.Xaml",
-    ];
-
     [Fact]
     public async Task EveryConcreteHeadsetDriver_AcceptsTraceLoggerAndIsRegisteredInDefaultRegistry()
     {
@@ -75,9 +67,7 @@ public sealed class RepositoryInvariantsTests
         Assert.DoesNotContain(referencedNames, n => n.Contains("NAudio", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(referencedNames, n => n.Contains("Ungenuity.Hardware.Hid", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(referencedNames, n => n.Contains("Ungenuity.Audio.Windows", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(referencedNames, n =>
-            ForbiddenWpfAssemblies.Contains(n, StringComparer.OrdinalIgnoreCase) ||
-            n.StartsWith("System.Windows", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(referencedNames, n => n.StartsWith("System.Windows", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -151,72 +141,6 @@ public sealed class RepositoryInvariantsTests
     }
 
     [Fact]
-    public void SpatialAudioService_UsesLocaleIndependentWindowsSonicGuid()
-    {
-        const string expectedGuid = "{b53d940c-b846-4831-9f76-d102b9b725a0}";
-
-        Assert.Equal(expectedGuid, SpatialAudioService.WindowsSonicFormat);
-
-        string repoRoot = FindRepositoryRoot();
-        string sourcePath = Path.Combine(
-            repoRoot,
-            "src",
-            "Ungenuity.Audio.Windows",
-            "Spatial",
-            "SpatialAudioService.cs");
-
-        string content = File.ReadAllText(sourcePath);
-
-        Assert.Contains($"WindowsSonicFormat = \"{expectedGuid}\"", content, StringComparison.Ordinal);
-        Assert.DoesNotContain("Windows Sonic for Headphones", content, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void InstallerScript_UsesLocaleIndependentUsersSidAndSafeIcaclsQuoting()
-    {
-        string repoRoot = FindRepositoryRoot();
-        string issPath = Path.Combine(repoRoot, "installer", "Ungenuity.iss");
-        string issContent = File.ReadAllText(issPath);
-        string[] lines = File.ReadAllLines(issPath);
-
-        string[] grantLines = lines
-            .Where(line => line.Contains("/grant", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-
-        Assert.True(
-            grantLines.Length >= 2,
-            $"Expected at least 2 icacls /grant lines in installer/Ungenuity.iss ([Run] and ssPostInstall), found {grantLines.Length}.");
-
-        foreach (string line in grantLines)
-        {
-            Assert.True(
-                line.Contains("*S-1-5-32-545", StringComparison.Ordinal),
-                $"icacls /grant line must use well-known SID *S-1-5-32-545: {line.Trim()}");
-        }
-
-        Assert.False(
-            Regex.IsMatch(issContent, @"(?i)\bUsers:"),
-            "installer/Ungenuity.iss must not reference English 'Users:' in ACL commands.");
-
-        string[] icaclsLines = lines
-            .Where(line =>
-                line.Contains("icacls", StringComparison.OrdinalIgnoreCase) ||
-                line.Contains("/grant", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-
-        foreach (string line in icaclsLines)
-        {
-            Assert.False(
-                Regex.IsMatch(line, @"\\"""),
-                $"icacls line must not have a trailing backslash before a closing quote: {line.Trim()}");
-        }
-
-        Assert.False(
-            Regex.IsMatch(issContent, @"(?i)config\\"),
-            "installer/Ungenuity.iss must not append a trailing backslash after 'config'.");
-    }
-
-    [Fact]
     public void ReleaseVersionStrings_MatchAcrossBuildPropsAvaloniaInstallerAndReleaseScript()
     {
         string repoRoot = FindRepositoryRoot();
@@ -250,11 +174,18 @@ public sealed class RepositoryInvariantsTests
         Assert.True(scriptMatch.Success, "Could not parse [string]$Version default from scripts/build-release.ps1.");
         string scriptVersion = scriptMatch.Groups[1].Value.Trim();
 
+        string nfpmPath = Path.Combine(repoRoot, "packaging", "linux", "nfpm.yaml");
+        string nfpmText = File.ReadAllText(nfpmPath);
+        Match nfpmMatch = Regex.Match(nfpmText, @"(?m)^version:\s*""?([^""\r\n]+)""?\s*$");
+        Assert.True(nfpmMatch.Success, "Could not parse version from packaging/linux/nfpm.yaml.");
+        string nfpmVersion = nfpmMatch.Groups[1].Value.Trim();
+
         var versions = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["Directory.Build.props"] = buildPropsVersion,
             ["installer/Ungenuity.iss"] = issVersion,
             ["scripts/build-release.ps1"] = scriptVersion,
+            ["packaging/linux/nfpm.yaml"] = nfpmVersion,
         };
 
         foreach (var (source, version) in versions)
@@ -268,6 +199,78 @@ public sealed class RepositoryInvariantsTests
         Assert.True(
             versions.Values.Distinct(StringComparer.Ordinal).Count() == 1,
             $"Version mismatch across release files: {distinctSummary}");
+    }
+
+    [Fact]
+    public void LinuxPackagingFiles_MatchAppIdentityAndSupportedHeadsetVidPids()
+    {
+        string repoRoot = FindRepositoryRoot();
+        string packagingDir = Path.Combine(repoRoot, "packaging", "linux");
+
+        string desktopPath = Path.Combine(packagingDir, AppIdentity.LinuxDesktopFileName);
+        Assert.True(File.Exists(desktopPath), $"Expected desktop file at '{desktopPath}'.");
+        string desktopText = File.ReadAllText(desktopPath);
+        Assert.DoesNotContain("\r", desktopText, StringComparison.Ordinal);
+        Assert.Contains("Exec=/usr/bin/ungenuity\n", desktopText, StringComparison.Ordinal);
+        Assert.Contains($"Icon={AppIdentity.LinuxApplicationId}\n", desktopText, StringComparison.Ordinal);
+        Assert.Contains($"StartupWMClass={AppIdentity.LinuxApplicationId}\n", desktopText, StringComparison.Ordinal);
+        Assert.Contains("Categories=AudioVideo;Audio;Utility;\n", desktopText, StringComparison.Ordinal);
+        Assert.Contains("Terminal=false\n", desktopText, StringComparison.Ordinal);
+
+        string rulesPath = Path.Combine(packagingDir, "60-ungenuity.rules");
+        Assert.True(File.Exists(rulesPath), $"Expected udev rules file at '{rulesPath}'.");
+        string rulesText = File.ReadAllText(rulesPath);
+        Assert.DoesNotContain("\r", rulesText, StringComparison.Ordinal);
+
+        string[] ruleLines = rulesText
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => !line.StartsWith('#'))
+            .ToArray();
+
+        var registry = HeadsetDriverRegistry.CreateDefault();
+        Assert.NotEmpty(registry.RegisteredDescriptors);
+        foreach (var descriptor in registry.RegisteredDescriptors)
+        {
+            string vidHex = descriptor.VendorId.ToString("x4", System.Globalization.CultureInfo.InvariantCulture);
+            string pidHex = descriptor.ProductId.ToString("x4", System.Globalization.CultureInfo.InvariantCulture);
+
+            bool hasMatchingRule = ruleLines.Any(line =>
+                line.Contains("SUBSYSTEM==\"hidraw\"", StringComparison.Ordinal) &&
+                line.Contains($"ATTRS{{idVendor}}==\"{vidHex}\"", StringComparison.Ordinal) &&
+                line.Contains($"ATTRS{{idProduct}}==\"{pidHex}\"", StringComparison.Ordinal) &&
+                line.Contains("MODE=\"0660\"", StringComparison.Ordinal) &&
+                line.Contains("TAG+=\"uaccess\"", StringComparison.Ordinal));
+
+            Assert.True(
+                hasMatchingRule,
+                $"packaging/linux/60-ungenuity.rules is missing hidraw udev rule for {descriptor.ModelName} ({vidHex}:{pidHex}).");
+        }
+
+        foreach (string scriptName in new[] { "postinstall.sh", "postremove.sh" })
+        {
+            string scriptPath = Path.Combine(packagingDir, scriptName);
+            Assert.True(File.Exists(scriptPath), $"Expected script at '{scriptPath}'.");
+            string scriptText = File.ReadAllText(scriptPath);
+            Assert.StartsWith("#!/bin/sh\n", scriptText, StringComparison.Ordinal);
+            Assert.DoesNotContain("\r", scriptText, StringComparison.Ordinal);
+        }
+
+        string noticesPath = Path.Combine(packagingDir, "THIRD-PARTY-LICENSES.txt");
+        Assert.True(File.Exists(noticesPath), $"Expected notices file at '{noticesPath}'.");
+        string noticesText = File.ReadAllText(noticesPath);
+        Assert.DoesNotContain("\r", noticesText, StringComparison.Ordinal);
+        Assert.Contains("https://github.com/werman/noise-suppression-for-voice", noticesText, StringComparison.Ordinal);
+        Assert.Contains("v1.22", noticesText, StringComparison.Ordinal);
+        Assert.Contains("GPL-3.0", noticesText, StringComparison.Ordinal);
+
+        string nfpmPath = Path.Combine(packagingDir, "nfpm.yaml");
+        string nfpmText = File.ReadAllText(nfpmPath);
+        Assert.DoesNotContain("\r", nfpmText, StringComparison.Ordinal);
+        Assert.Contains("/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so", nfpmText, StringComparison.Ordinal);
+        Assert.Contains("/usr/lib/udev/rules.d/60-ungenuity.rules", nfpmText, StringComparison.Ordinal);
+        Assert.Contains($"/usr/share/applications/{AppIdentity.LinuxDesktopFileName}", nfpmText, StringComparison.Ordinal);
+        Assert.Contains($"/usr/share/icons/hicolor/256x256/apps/{AppIdentity.LinuxApplicationId}.png", nfpmText, StringComparison.Ordinal);
+        Assert.Contains("/usr/share/doc/ungenuity/THIRD-PARTY-LICENSES.txt", nfpmText, StringComparison.Ordinal);
     }
 
     private static Type[] GetConcreteHeadsetDriverTypes(Assembly hidAssembly) =>

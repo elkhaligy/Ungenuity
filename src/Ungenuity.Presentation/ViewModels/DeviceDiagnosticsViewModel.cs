@@ -22,7 +22,6 @@ public sealed record AutoPowerOffPresetOption(int Minutes, string Label);
 
 public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisposable
 {
-    public const string EqualizerApoDownloadUrl = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/";
     private static readonly TimeSpan DefaultSidetoneDebounceDelay = TimeSpan.FromMilliseconds(100);
 
     private readonly IAudioPrerequisitesChecker _prerequisitesChecker;
@@ -33,13 +32,16 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     private readonly IFileDialogService? _fileDialogService;
     private readonly IHidTraceLogger? _hidTraceLogger;
     private readonly IAppSettingsStore? _appSettingsStore;
+    private readonly IAudioBackendToolsService _backendTools;
     private readonly TimeSpan _sidetoneDebounceDelay;
     private readonly Lock _debounceGate = new();
-    private readonly List<string> _rawDiagnosticWarnings = [];
+    private readonly List<AudioDiagnosticWarning> _rawDiagnosticWarnings = [];
 
     private IHeadsetDriver? _activeDriver;
     private SidetoneGainRange _sidetoneGainRange = SidetoneGainRange.Cloud3WiredDefault;
     private IReadOnlyList<int> _supportedAutoPowerOffMinutes = IAutoPowerOffControl.DefaultSupportedMinutes;
+    private string? _dspBackendRawPath;
+    private string? _spatialToolRawPath;
     private CancellationTokenSource? _sidetoneDebounceCts;
     private CancellationTokenSource? _autoPowerOffDebounceCts;
     private bool _suppressHardwareWrites;
@@ -55,7 +57,8 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         TimeSpan? sidetoneDebounceDelay = null,
         IFileDialogService? fileDialogService = null,
         IHidTraceLogger? hidTraceLogger = null,
-        IAppSettingsStore? appSettingsStore = null)
+        IAppSettingsStore? appSettingsStore = null,
+        IAudioBackendToolsService? backendTools = null)
     {
         _prerequisitesChecker = prerequisitesChecker ?? throw new ArgumentNullException(nameof(prerequisitesChecker));
         _dspConfigWriter = dspConfigWriter ?? throw new ArgumentNullException(nameof(dspConfigWriter));
@@ -65,9 +68,11 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         _fileDialogService = fileDialogService;
         _hidTraceLogger = hidTraceLogger;
         _appSettingsStore = appSettingsStore;
+        _backendTools = backendTools ?? NoOpAudioBackendToolsService.Instance;
         _sidetoneDebounceDelay = sidetoneDebounceDelay ?? DefaultSidetoneDebounceDelay;
 
         DiagnosticWarnings = [];
+        ChecklistItems = [];
         AutoPowerOffPresetOptions = [];
         RebuildAutoPowerOffPresetOptions(IAutoPowerOffControl.DefaultSupportedMinutes);
         DeviceDisplayName = "No Headset";
@@ -77,7 +82,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         _suppressStartupWrites = true;
         try
         {
-            LaunchOnWindowsStartup = _platformShellService.IsLaunchOnStartupEnabled();
+            LaunchOnStartup = _platformShellService.IsLaunchOnStartupEnabled();
             StartMinimizedToTray = _appSettingsStore?.Load().StartMinimizedToTray ?? true;
         }
         finally
@@ -89,6 +94,8 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     public Action<string, string, bool>? StatusReporter { get; set; }
 
     public Func<Task>? ReconnectRequested { get; set; }
+
+    public Func<Task>? DiagnosticsRefreshed { get; set; }
 
     public Func<EqProfile?>? ActiveEqProfileProvider { get; set; }
 
@@ -104,6 +111,8 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         "hid-trace.log");
 
     public ObservableCollection<string> DiagnosticWarnings { get; }
+
+    public ObservableCollection<string> ChecklistItems { get; }
 
     public ObservableCollection<AutoPowerOffPresetOption> AutoPowerOffPresetOptions { get; }
 
@@ -168,37 +177,80 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     public partial bool? IsHardwareSurroundEnabled { get; set; }
 
     [ObservableProperty]
-    public partial bool LaunchOnWindowsStartup { get; set; }
+    public partial bool LaunchOnStartup { get; set; }
 
     [ObservableProperty]
     public partial bool StartMinimizedToTray { get; set; } = true;
 
     [ObservableProperty]
-    public partial bool IsApoCurrentlyRequired { get; set; }
+    public partial bool IsDspCurrentlyRequired { get; set; }
 
     [ObservableProperty]
     public partial bool HidTraceLoggingEnabled { get; set; }
 
     [ObservableProperty]
-    public partial bool IsEqualizerApoInstalled { get; set; }
+    public partial string DspBackendName { get; set; } = "Software DSP";
 
     [ObservableProperty]
-    public partial string EqualizerApoPathDisplay { get; set; } = "Not installed";
+    public partial string DspBackendShortName { get; set; } = "DSP";
 
     [ObservableProperty]
-    public partial bool HasMasterConfigIncludes { get; set; }
+    public partial string DiagnosticsSectionTitle { get; set; } = "AUDIO ENGINE";
 
     [ObservableProperty]
-    public partial bool IsRnNoisePluginInstalled { get; set; }
+    public partial bool IsDspBackendReady { get; set; }
 
     [ObservableProperty]
-    public partial string RnNoisePluginPathDisplay { get; set; } = "Not found";
+    public partial string DspBackendPathDisplay { get; set; } = "Unavailable";
 
     [ObservableProperty]
-    public partial bool IsSoundVolumeViewAvailable { get; set; }
+    public partial bool HasDspConfigLinked { get; set; }
 
     [ObservableProperty]
-    public partial string SoundVolumeViewPathDisplay { get; set; } = "Not found";
+    public partial bool RequiresDspConfigLink { get; set; } = true;
+
+    [ObservableProperty]
+    public partial string DspConfigLinkLabel { get; set; } = "DSP Configuration Hooks";
+
+    [ObservableProperty]
+    public partial string DspConfigLinkDetails { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    public partial bool IsMicNoiseSuppressionReady { get; set; }
+
+    [ObservableProperty]
+    public partial string MicNoiseSuppressionPluginPathDisplay { get; set; } = "Not found";
+
+    [ObservableProperty]
+    public partial string MicNoiseSuppressionLabel { get; set; } = "Noise Suppression Plugin";
+
+    [ObservableProperty]
+    public partial string MicNoiseSuppressionDescription { get; set; } =
+        "Real-time neural voice isolation before EQ and gain (requires 48 kHz mic format).";
+
+    [ObservableProperty]
+    public partial bool SupportsMicNoiseSuppressionChunkData { get; set; }
+
+    [ObservableProperty]
+    public partial string MicNoiseSuppressionChunkDataDescription { get; set; } =
+        "Optional plugin preset ChunkData string. Leave blank unless supplying a custom preset.";
+
+    [ObservableProperty]
+    public partial bool SupportsSpatialTool { get; set; }
+
+    [ObservableProperty]
+    public partial string SpatialToolLabel { get; set; } = "Spatial Audio Helper";
+
+    [ObservableProperty]
+    public partial bool IsSpatialToolAvailable { get; set; }
+
+    [ObservableProperty]
+    public partial string SpatialToolPathDisplay { get; set; } = "Not found";
+
+    [ObservableProperty]
+    public partial string? ChecklistTitle { get; set; }
+
+    public bool HasChecklist => !string.IsNullOrWhiteSpace(ChecklistTitle) && ChecklistItems.Count > 0;
 
     public bool SupportsSidetoneToggle => Capabilities.HasFlag(HeadsetCapabilities.SidetoneToggle);
     public bool SupportsSidetoneLevel => Capabilities.HasFlag(HeadsetCapabilities.SidetoneLevel);
@@ -226,7 +278,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     };
     public string HardwareSurroundSummaryText => IsHardwareSurroundEnabled switch
     {
-        true => "Hardware 7.1 Surround is ON via the headset's built-in DSP. Press the earcup Power/7.1 button to toggle; disable it when using Windows Spatial Sound or HeSuVi to avoid double virtualization.",
+        true => "Hardware 7.1 Surround is ON via the headset's built-in DSP. Press the earcup Power/7.1 button to toggle; disable it when using OS spatial audio or HeSuVi to avoid double virtualization.",
         false => "Hardware 7.1 Surround is OFF. Press the earcup Power/7.1 button to toggle the dongle's built-in 7.1 virtualization (read-only over USB HID).",
         null => "Read-only status over USB HID. Press the earcup Power/7.1 button to toggle the dongle's built-in 7.1 Surround.",
     };
@@ -245,56 +297,86 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     public bool ShowHeaderBatteryOrStandbyPill => IsStandby || (SupportsBatteryStatus && IsConnected);
     public bool ShowHeaderChargingIcon => !IsStandby && SupportsBatteryStatus && IsConnected && IsCharging;
     public bool ShowHeaderBatteryIcon => !IsStandby && SupportsBatteryStatus && IsConnected && !IsCharging;
-    public bool ShowAddIncludesButton => IsEqualizerApoInstalled && !HasMasterConfigIncludes;
+    public bool CanInstallDspBackend => !string.IsNullOrWhiteSpace(_backendTools.DspBackendInstallUrl);
 
-    public bool ShowInstallEqualizerApoButton => !IsEqualizerApoInstalled;
+    public string InstallDspBackendLabel => string.IsNullOrWhiteSpace(_backendTools.InstallDspBackendLabel)
+        ? $"Install {DspBackendShortName}"
+        : _backendTools.InstallDspBackendLabel;
 
-    public bool IsApoReady => IsEqualizerApoInstalled && HasMasterConfigIncludes;
+    public bool ShowInstallDspBackendButton => CanInstallDspBackend && !IsDspBackendReady;
 
-    public bool IsApoInactive => !IsApoReady;
+    public bool ShowExternalConfiguratorButton => _backendTools.SupportsExternalConfigurator;
 
-    public string EqualizerApoStatusLabel => IsEqualizerApoInstalled
-        ? "Installed"
-        : !IsApoCurrentlyRequired
-            ? "Not Installed (Optional)"
-            : "Not Installed";
+    public string ExternalConfiguratorLabel => _backendTools.ExternalConfiguratorLabel;
 
-    public PrerequisiteStatusTone EqualizerApoStatusTone => IsEqualizerApoInstalled
+    public bool CanOpenExternalConfigurator =>
+        ShowExternalConfiguratorButton &&
+        IsDspBackendReady &&
+        !string.IsNullOrWhiteSpace(_dspBackendRawPath);
+
+    public bool ShowLinkDspConfigButton => RequiresDspConfigLink && IsDspBackendReady && !HasDspConfigLinked;
+
+    public bool ShowBrowseSpatialToolButton => SupportsSpatialTool && _backendTools.SupportsSpatialToolInstall;
+
+    public bool IsDspPipelineReady => IsDspBackendReady && (!RequiresDspConfigLink || HasDspConfigLinked);
+
+    public bool IsDspPipelineInactive => !IsDspPipelineReady;
+
+    public string DspBackendStatusLabel
+    {
+        get
+        {
+            bool installable = RequiresDspConfigLink || CanInstallDspBackend;
+            if (IsDspBackendReady)
+            {
+                return installable ? "Installed" : "Ready";
+            }
+
+            return !IsDspCurrentlyRequired
+                ? installable ? "Not Installed (Optional)" : "Unavailable (Optional)"
+                : installable ? "Not Installed" : "Unavailable";
+        }
+    }
+
+    public PrerequisiteStatusTone DspBackendStatusTone => IsDspBackendReady
         ? PrerequisiteStatusTone.Ready
-        : !IsApoCurrentlyRequired
+        : !IsDspCurrentlyRequired
             ? PrerequisiteStatusTone.Optional
             : PrerequisiteStatusTone.Warning;
 
-    public string MasterIncludesStatusLabel => HasMasterConfigIncludes
+    public string DspConfigLinkStatusLabel => HasDspConfigLinked
         ? "Hooked"
-        : !IsEqualizerApoInstalled && !IsApoCurrentlyRequired
+        : !IsDspBackendReady && !IsDspCurrentlyRequired
             ? "Optional"
             : "Action Needed";
 
-    public PrerequisiteStatusTone MasterIncludesStatusTone => HasMasterConfigIncludes
+    public PrerequisiteStatusTone DspConfigLinkStatusTone => HasDspConfigLinked
         ? PrerequisiteStatusTone.Ready
-        : !IsEqualizerApoInstalled && !IsApoCurrentlyRequired
+        : !IsDspBackendReady && !IsDspCurrentlyRequired
             ? PrerequisiteStatusTone.Optional
             : PrerequisiteStatusTone.Warning;
 
-    public string RnNoiseStatusLabel => IsRnNoisePluginInstalled
+    public string MicNoiseSuppressionStatusLabel => IsMicNoiseSuppressionReady
         ? "Ready"
-        : !IsEqualizerApoInstalled && !IsApoCurrentlyRequired
+        : !IsDspBackendReady && !IsDspCurrentlyRequired
             ? "Optional"
             : "Missing";
 
-    public PrerequisiteStatusTone RnNoiseStatusTone => IsRnNoisePluginInstalled
+    public PrerequisiteStatusTone MicNoiseSuppressionStatusTone => IsMicNoiseSuppressionReady
         ? PrerequisiteStatusTone.Ready
-        : !IsEqualizerApoInstalled && !IsApoCurrentlyRequired
+        : !IsDspBackendReady && !IsDspCurrentlyRequired
             ? PrerequisiteStatusTone.Optional
             : PrerequisiteStatusTone.Warning;
 
-    public string SoundVolumeViewStatusLabel => IsSoundVolumeViewAvailable ? "Ready" : "Missing";
+    public string SpatialToolStatusLabel => IsSpatialToolAvailable ? "Ready" : "Missing";
 
-    public bool CanOpenEqualizerApoConfigurator =>
-        IsEqualizerApoInstalled &&
-        !string.IsNullOrWhiteSpace(EqualizerApoPathDisplay) &&
-        !string.Equals(EqualizerApoPathDisplay, "Not found", StringComparison.OrdinalIgnoreCase);
+    public string HeSuViPrerequisiteWarningTitle => $"{DspBackendName} Prerequisite Inactive";
+
+    public string HeSuViPrerequisiteWarningMessage => RequiresDspConfigLink
+        ? $"HeSuVi convolution requires {DspBackendName} and active Ungenuity playback hooks."
+        : $"HeSuVi convolution requires an active {DspBackendName} backend.";
+
+    public string DiagnosticsCopyHint => $"Copy formatted device, USB ID, and {DspBackendShortName} status for issue reports.";
 
     public string DiagnosticSummaryText => DiagnosticWarnings.Count == 0
         ? "All audio pipeline checks passed"
@@ -869,47 +951,81 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     {
         AudioDiagnosticStatus status = _prerequisitesChecker.Check();
 
-        IsEqualizerApoInstalled = status.IsEqualizerApoInstalled;
-        EqualizerApoPathDisplay = status.EqualizerApoInstallPath ?? "Not found";
-        HasMasterConfigIncludes = status.HasMasterConfigIncludes;
-        IsRnNoisePluginInstalled = status.IsRnNoisePluginInstalled;
-        RnNoisePluginPathDisplay = status.RnNoisePluginPath ?? "Not found";
-        IsSoundVolumeViewAvailable = status.IsSoundVolumeViewAvailable;
-        SoundVolumeViewPathDisplay = status.SoundVolumeViewPath ?? "Not found";
+        DspBackendName = string.IsNullOrWhiteSpace(status.DspBackendName) ? "Software DSP" : status.DspBackendName;
+        DspBackendShortName = string.IsNullOrWhiteSpace(status.DspBackendShortName) ? "DSP" : status.DspBackendShortName;
+        DiagnosticsSectionTitle = string.IsNullOrWhiteSpace(status.DiagnosticsSectionTitle) ? "AUDIO ENGINE" : status.DiagnosticsSectionTitle;
+        IsDspBackendReady = status.IsDspBackendReady;
+        _dspBackendRawPath = string.IsNullOrWhiteSpace(status.DspBackendPath) ? null : status.DspBackendPath.Trim();
+        DspBackendPathDisplay = _dspBackendRawPath ?? (status.RequiresDspConfigLink || CanInstallDspBackend ? "Not found" : "Not active on this host");
+        RequiresDspConfigLink = status.RequiresDspConfigLink;
+        HasDspConfigLinked = status.HasDspConfigLinked;
+        DspConfigLinkLabel = status.DspConfigLinkLabel;
+        DspConfigLinkDetails = status.DspConfigLinkDetails;
+        IsMicNoiseSuppressionReady = status.IsMicNoiseSuppressionReady;
+        MicNoiseSuppressionPluginPathDisplay = status.MicNoiseSuppressionPluginPath ?? "Not found";
+        MicNoiseSuppressionLabel = status.MicNoiseSuppressionLabel;
+        MicNoiseSuppressionDescription = status.MicNoiseSuppressionDescription;
+        SupportsMicNoiseSuppressionChunkData = status.SupportsMicNoiseSuppressionChunkData;
+        MicNoiseSuppressionChunkDataDescription = status.MicNoiseSuppressionChunkDataDescription;
+        SupportsSpatialTool = status.SupportsSpatialTool;
+        SpatialToolLabel = status.SpatialToolLabel;
+        IsSpatialToolAvailable = status.IsSpatialToolAvailable;
+        _spatialToolRawPath = string.IsNullOrWhiteSpace(status.SpatialToolPath) ? null : status.SpatialToolPath.Trim();
+        SpatialToolPathDisplay = _spatialToolRawPath ?? "Not found";
+
+        ChecklistTitle = status.ChecklistTitle;
+        ChecklistItems.Clear();
+        foreach (string item in status.ChecklistItems)
+        {
+            ChecklistItems.Add(item);
+        }
 
         _rawDiagnosticWarnings.Clear();
-        foreach (string warning in status.Warnings)
+        foreach (AudioDiagnosticWarning warning in status.GetEffectiveWarnings())
         {
             _rawDiagnosticWarnings.Add(warning);
         }
 
         RebuildVisibleDiagnosticWarnings();
-        OnPropertyChanged(nameof(ShowAddIncludesButton));
-        OnPropertyChanged(nameof(ShowInstallEqualizerApoButton));
         NotifyDiagnosticsSummaryPresentation();
+
+        if (DiagnosticsRefreshed is not null)
+        {
+            _ = InvokeDiagnosticsRefreshedSafeAsync();
+        }
+    }
+
+    private async Task InvokeDiagnosticsRefreshedSafeAsync()
+    {
+        try
+        {
+            if (DiagnosticsRefreshed is not null)
+            {
+                await DiagnosticsRefreshed().ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            StartupLogger.LogException("DiagnosticsRefreshed", ex);
+        }
     }
 
     private void RebuildVisibleDiagnosticWarnings()
     {
-        bool suppressOptionalApoWarnings = !IsEqualizerApoInstalled && !IsApoCurrentlyRequired;
+        bool suppressOptionalWarnings = !IsDspBackendReady && !IsDspCurrentlyRequired;
         DiagnosticWarnings.Clear();
-        foreach (string warning in _rawDiagnosticWarnings)
+        foreach (AudioDiagnosticWarning warning in _rawDiagnosticWarnings)
         {
-            if (suppressOptionalApoWarnings && IsOptionalApoWarning(warning))
+            if (suppressOptionalWarnings && warning.IsOptionalWhenDspUnused)
             {
                 continue;
             }
 
-            DiagnosticWarnings.Add(warning);
+            DiagnosticWarnings.Add(warning.Message);
         }
 
         OnPropertyChanged(nameof(DiagnosticSummaryText));
     }
-
-    private static bool IsOptionalApoWarning(string warning) =>
-        warning.Contains("Equalizer APO was not found", StringComparison.OrdinalIgnoreCase) ||
-        warning.Contains("Master config", StringComparison.OrdinalIgnoreCase) ||
-        warning.Contains("RNNoise VST2 DLL", StringComparison.OrdinalIgnoreCase);
 
     public string BuildDiagnosticsReport()
     {
@@ -924,10 +1040,16 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         }
         sb.AppendLine($"Connection: {ConnectionStatusLabel}");
         sb.AppendLine($"Capabilities: {CapabilitiesSummary}");
-        sb.AppendLine($"Equalizer APO: {EqualizerApoStatusLabel} ({EqualizerApoPathDisplay})");
-        sb.AppendLine($"Config Includes: {MasterIncludesStatusLabel}");
-        sb.AppendLine($"RNNoise VST2: {RnNoiseStatusLabel} ({RnNoisePluginPathDisplay})");
-        sb.AppendLine($"SoundVolumeView: {SoundVolumeViewStatusLabel} ({SoundVolumeViewPathDisplay})");
+        sb.AppendLine($"{DspBackendName}: {DspBackendStatusLabel} ({DspBackendPathDisplay})");
+        if (RequiresDspConfigLink)
+        {
+            sb.AppendLine($"{DspConfigLinkLabel}: {DspConfigLinkStatusLabel}");
+        }
+        sb.AppendLine($"{MicNoiseSuppressionLabel}: {MicNoiseSuppressionStatusLabel} ({MicNoiseSuppressionPluginPathDisplay})");
+        if (SupportsSpatialTool)
+        {
+            sb.AppendLine($"{SpatialToolLabel}: {SpatialToolStatusLabel} ({SpatialToolPathDisplay})");
+        }
         sb.AppendLine($"HID Trace Logging: {(HidTraceLoggingEnabled ? "Enabled" : "Disabled")} ({HidTraceLogPathDisplay})");
         sb.AppendLine($"Pipeline Summary: {DiagnosticSummaryText}");
         if (DiagnosticWarnings.Count > 0)
@@ -942,35 +1064,32 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     }
 
     [RelayCommand]
-    private void OpenEqualizerApoDownload()
+    private void OpenDspBackendDownload()
     {
-        _platformShellService.TryOpenUrl(EqualizerApoDownloadUrl);
+        string? url = _backendTools.DspBackendInstallUrl;
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            _platformShellService.TryOpenUrl(url);
+        }
     }
 
     [RelayCommand]
-    private void OpenEqualizerApoConfigurator()
+    private void OpenExternalConfigurator()
     {
-        if (!CanOpenEqualizerApoConfigurator)
+        if (!CanOpenExternalConfigurator)
         {
             StatusReporter?.Invoke(
-                "Equalizer APO Not Found",
-                "Equalizer APO installation directory was not detected on this system.",
+                $"{DspBackendName} Not Found",
+                $"{DspBackendName} installation directory was not detected on this system.",
                 true);
             return;
         }
 
-        string configuratorPath = Path.Combine(EqualizerApoPathDisplay, "Configurator.exe");
-        string editorPath = Path.Combine(EqualizerApoPathDisplay, "Editor.exe");
-        string? targetPath = File.Exists(configuratorPath)
-            ? configuratorPath
-            : File.Exists(editorPath)
-                ? editorPath
-                : null;
-
+        string? targetPath = _backendTools.ResolveExternalConfiguratorPath(_dspBackendRawPath);
         if (targetPath is not null && _platformShellService.TryLaunchExternalFile(targetPath))
         {
             StatusReporter?.Invoke(
-                "Equalizer APO Launched",
+                $"{DspBackendName} Launched",
                 $"Opened {Path.GetFileName(targetPath)}.",
                 false);
             return;
@@ -978,7 +1097,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
 
         StatusReporter?.Invoke(
             "Unable to Open Configurator",
-            $"Could not locate or launch Equalizer APO Configurator.exe in '{EqualizerApoPathDisplay}'.",
+            $"Could not locate or launch the {DspBackendName} configurator in '{DspBackendPathDisplay}'.",
             true);
     }
 
@@ -994,22 +1113,22 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
     }
 
     [RelayCommand]
-    private void AddMasterConfigIncludes()
+    private void LinkDspConfig()
     {
         try
         {
             _dspConfigWriter.EnsureMasterConfigIncludes();
             RefreshDiagnostics();
             StatusReporter?.Invoke(
-                "Equalizer APO Updated",
-                "Added Ungenuity playback and microphone includes to config.txt.",
+                $"{DspBackendName} Updated",
+                $"Added Ungenuity playback and microphone hooks to {DspBackendName}.",
                 false);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             StatusReporter?.Invoke(
                 "Permission Required",
-                $"Could not update Equalizer APO config.txt: {ex.Message} Try running Ungenuity as Administrator or granting write permissions to EqualizerAPO\\config.",
+                $"Could not update {DspBackendName} configuration: {ex.Message}",
                 true);
         }
     }
@@ -1062,65 +1181,38 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         _platformShellService.CopyTextToClipboardAsync(HidTraceLogPathDisplay);
 
     [RelayCommand]
-    private async Task BrowseSoundVolumeViewAsync()
+    private async Task BrowseSpatialToolAsync()
     {
-        if (_fileDialogService is null)
+        if (_fileDialogService is null || !_backendTools.SupportsSpatialToolInstall)
         {
             return;
         }
 
-        string? initialDir = null;
-        if (IsSoundVolumeViewAvailable && !string.IsNullOrWhiteSpace(SoundVolumeViewPathDisplay))
+        string? toolFileName = _backendTools.SpatialToolExecutableFileName;
+        if (string.IsNullOrWhiteSpace(toolFileName))
         {
-            initialDir = Path.GetDirectoryName(SoundVolumeViewPathDisplay);
-        }
-        else
-        {
-            string installerToolsDir = Path.Combine(AppContext.BaseDirectory, "Tools", "SoundVolumeView");
-            if (Directory.Exists(installerToolsDir))
-            {
-                initialDir = installerToolsDir;
-            }
+            return;
         }
 
+        string? initialDir = _backendTools.GetSuggestedSpatialToolSearchDirectory(_spatialToolRawPath);
         string? selectedPath = await _fileDialogService
-            .PickExecutableFileAsync("SoundVolumeView.exe", initialDir)
+            .PickExecutableFileAsync(toolFileName, initialDir)
             .ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(selectedPath) || !File.Exists(selectedPath))
+        if (string.IsNullOrWhiteSpace(selectedPath))
         {
             return;
         }
 
-        string toolsDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Ungenuity",
-            "tools");
-        string targetPath = Path.Combine(toolsDir, "SoundVolumeView.exe");
-
-        try
+        AudioBackendToolResult installResult = _backendTools.InstallSpatialTool(selectedPath);
+        await _dispatcher.InvokeAsync(() =>
         {
-            Directory.CreateDirectory(toolsDir);
-            if (!string.Equals(Path.GetFullPath(selectedPath), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase))
-            {
-                File.Copy(selectedPath, targetPath, overwrite: true);
-            }
-
-            await _dispatcher.InvokeAsync(() =>
+            if (installResult.Succeeded)
             {
                 RefreshDiagnostics();
-                StatusReporter?.Invoke(
-                    "SoundVolumeView Configured",
-                    $"Installed SoundVolumeView.exe to '{targetPath}'.",
-                    false);
-            }).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            await _dispatcher.InvokeAsync(() => StatusReporter?.Invoke(
-                "SoundVolumeView Error",
-                $"Unable to copy SoundVolumeView.exe: {ex.Message}",
-                true)).ConfigureAwait(false);
-        }
+            }
+
+            StatusReporter?.Invoke(installResult.Title, installResult.Message, installResult.IsError);
+        }).ConfigureAwait(false);
     }
 
     partial void OnIsConnectedChanged(bool value) =>
@@ -1197,34 +1289,44 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         NotifyConnectionAndBatteryPresentation();
     }
 
-    partial void OnIsEqualizerApoInstalledChanged(bool value)
-    {
-        OnPropertyChanged(nameof(ShowAddIncludesButton));
-        OnPropertyChanged(nameof(ShowInstallEqualizerApoButton));
-        RebuildVisibleDiagnosticWarnings();
-        NotifyDiagnosticsSummaryPresentation();
-    }
-
-    partial void OnIsApoCurrentlyRequiredChanged(bool value)
+    partial void OnIsDspBackendReadyChanged(bool value)
     {
         RebuildVisibleDiagnosticWarnings();
         NotifyDiagnosticsSummaryPresentation();
     }
 
-    partial void OnEqualizerApoPathDisplayChanged(string value) =>
-        OnPropertyChanged(nameof(CanOpenEqualizerApoConfigurator));
-
-    partial void OnHasMasterConfigIncludesChanged(bool value)
+    partial void OnIsDspCurrentlyRequiredChanged(bool value)
     {
-        OnPropertyChanged(nameof(ShowAddIncludesButton));
+        RebuildVisibleDiagnosticWarnings();
         NotifyDiagnosticsSummaryPresentation();
     }
 
-    partial void OnIsRnNoisePluginInstalledChanged(bool value) =>
+    partial void OnDspBackendNameChanged(string value) =>
         NotifyDiagnosticsSummaryPresentation();
 
-    partial void OnIsSoundVolumeViewAvailableChanged(bool value) =>
+    partial void OnDspBackendShortNameChanged(string value) =>
         NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnDspBackendPathDisplayChanged(string value) =>
+        OnPropertyChanged(nameof(CanOpenExternalConfigurator));
+
+    partial void OnHasDspConfigLinkedChanged(bool value) =>
+        NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnRequiresDspConfigLinkChanged(bool value) =>
+        NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnIsMicNoiseSuppressionReadyChanged(bool value) =>
+        NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnSupportsSpatialToolChanged(bool value) =>
+        NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnIsSpatialToolAvailableChanged(bool value) =>
+        NotifyDiagnosticsSummaryPresentation();
+
+    partial void OnChecklistTitleChanged(string? value) =>
+        OnPropertyChanged(nameof(HasChecklist));
 
     partial void OnSidetoneEnabledChanged(bool value)
     {
@@ -1330,7 +1432,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
         }
     }
 
-    partial void OnLaunchOnWindowsStartupChanged(bool value)
+    partial void OnLaunchOnStartupChanged(bool value)
     {
         if (_suppressStartupWrites)
         {
@@ -1346,7 +1448,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
             _suppressStartupWrites = true;
             try
             {
-                LaunchOnWindowsStartup = !value;
+                LaunchOnStartup = !value;
             }
             finally
             {
@@ -1373,7 +1475,7 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
             _appSettingsStore.Save(current with { StartMinimizedToTray = value });
         }
 
-        if (!LaunchOnWindowsStartup || !_platformShellService.SupportsLaunchOnStartup)
+        if (!LaunchOnStartup || !_platformShellService.SupportsLaunchOnStartup)
         {
             return;
         }
@@ -1686,18 +1788,27 @@ public sealed partial class DeviceDiagnosticsViewModel : ObservableObject, IDisp
 
     private void NotifyDiagnosticsSummaryPresentation()
     {
-        OnPropertyChanged(nameof(IsApoReady));
-        OnPropertyChanged(nameof(IsApoInactive));
-        OnPropertyChanged(nameof(ShowAddIncludesButton));
-        OnPropertyChanged(nameof(ShowInstallEqualizerApoButton));
-        OnPropertyChanged(nameof(EqualizerApoStatusLabel));
-        OnPropertyChanged(nameof(EqualizerApoStatusTone));
-        OnPropertyChanged(nameof(MasterIncludesStatusLabel));
-        OnPropertyChanged(nameof(MasterIncludesStatusTone));
-        OnPropertyChanged(nameof(RnNoiseStatusLabel));
-        OnPropertyChanged(nameof(RnNoiseStatusTone));
-        OnPropertyChanged(nameof(SoundVolumeViewStatusLabel));
-        OnPropertyChanged(nameof(CanOpenEqualizerApoConfigurator));
+        OnPropertyChanged(nameof(IsDspPipelineReady));
+        OnPropertyChanged(nameof(IsDspPipelineInactive));
+        OnPropertyChanged(nameof(CanInstallDspBackend));
+        OnPropertyChanged(nameof(InstallDspBackendLabel));
+        OnPropertyChanged(nameof(ShowInstallDspBackendButton));
+        OnPropertyChanged(nameof(ShowExternalConfiguratorButton));
+        OnPropertyChanged(nameof(ExternalConfiguratorLabel));
+        OnPropertyChanged(nameof(CanOpenExternalConfigurator));
+        OnPropertyChanged(nameof(ShowLinkDspConfigButton));
+        OnPropertyChanged(nameof(ShowBrowseSpatialToolButton));
+        OnPropertyChanged(nameof(DspBackendStatusLabel));
+        OnPropertyChanged(nameof(DspBackendStatusTone));
+        OnPropertyChanged(nameof(DspConfigLinkStatusLabel));
+        OnPropertyChanged(nameof(DspConfigLinkStatusTone));
+        OnPropertyChanged(nameof(MicNoiseSuppressionStatusLabel));
+        OnPropertyChanged(nameof(MicNoiseSuppressionStatusTone));
+        OnPropertyChanged(nameof(SpatialToolStatusLabel));
+        OnPropertyChanged(nameof(HeSuViPrerequisiteWarningTitle));
+        OnPropertyChanged(nameof(HeSuViPrerequisiteWarningMessage));
+        OnPropertyChanged(nameof(DiagnosticsCopyHint));
+        OnPropertyChanged(nameof(HasChecklist));
         OnPropertyChanged(nameof(DiagnosticSummaryText));
     }
 

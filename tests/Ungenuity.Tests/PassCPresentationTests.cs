@@ -24,14 +24,14 @@ public sealed class PassCPresentationTests
         vm.NavigateToTabCommand.Execute("2");
         Assert.Equal(2, vm.SelectedTabIndex);
 
-        vm.NavigateToTabCommand.Execute(5);
-        Assert.Equal(5, vm.SelectedTabIndex);
+        vm.NavigateToTabCommand.Execute(6);
+        Assert.Equal(6, vm.SelectedTabIndex);
 
         vm.NavigateToTabCommand.Execute("99");
-        Assert.Equal(5, vm.SelectedTabIndex);
+        Assert.Equal(6, vm.SelectedTabIndex);
 
         vm.NavigateToTabCommand.Execute("-1");
-        Assert.Equal(5, vm.SelectedTabIndex);
+        Assert.Equal(6, vm.SelectedTabIndex);
     }
 
     [Fact]
@@ -56,7 +56,7 @@ public sealed class PassCPresentationTests
 
         vm.Microphone.IsMicMuted = true;
         Assert.Equal("Muted", vm.Microphone.MicMuteStatusLabel);
-        Assert.Contains("Windows capture endpoint", vm.Microphone.MicMuteSourceNote);
+        Assert.Contains("system capture endpoint", vm.Microphone.MicMuteSourceNote);
 
         vm.Microphone.IsHardwareMicMuted = true;
         Assert.Equal("Hardware Muted", vm.Microphone.MicMuteStatusLabel);
@@ -118,8 +118,8 @@ public sealed class PassCPresentationTests
 
         Assert.Equal("03F0:05B7", diag.UsbVidPidDisplay);
         Assert.Equal("Discharging · 82%", diag.PowerStateDisplay);
-        Assert.True(diag.IsApoReady);
-        Assert.False(diag.IsApoInactive);
+        Assert.True(diag.IsDspPipelineReady);
+        Assert.False(diag.IsDspPipelineInactive);
 
         diag.UpdateBatteryState(82, isCharging: true);
         Assert.Equal("Charging · 82%", diag.PowerStateDisplay);
@@ -133,7 +133,7 @@ public sealed class PassCPresentationTests
     }
 
     [Fact]
-    public void DeviceDiagnosticsViewModel_OpenEqualizerApoConfigurator_LaunchesWhenExecutableExists()
+    public void DeviceDiagnosticsViewModel_OpenExternalConfigurator_LaunchesWhenExecutableExists()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"ungenuity-apo-test-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -151,18 +151,103 @@ public sealed class PassCPresentationTests
                 shell,
                 applier,
                 new SyncDispatcher(),
-                TimeSpan.Zero);
+                TimeSpan.Zero,
+                backendTools: new FakeBackendTools(configurator));
 
             diag.RefreshDiagnostics();
-            Assert.True(diag.CanOpenEqualizerApoConfigurator);
+            Assert.True(diag.CanOpenExternalConfigurator);
 
-            diag.OpenEqualizerApoConfiguratorCommand.Execute(null);
+            diag.OpenExternalConfiguratorCommand.Execute(null);
             Assert.Equal(configurator, shell.LastLaunchedFile);
         }
         finally
         {
             Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task SpatialAudioViewModel_DynamicallyFiltersAvailableModesAndBackendCopy()
+    {
+        var spatial = new StubSpatialService { Modes = [SpatialMode.Off, SpatialMode.HeSuVi] };
+        var vm = new SpatialAudioViewModel(new StubFiles(), spatial)
+        {
+            DspBackendName = "PipeWire",
+        };
+
+        await vm.RefreshAvailableModesAsync();
+
+        Assert.Equal([SpatialMode.Off, SpatialMode.HeSuVi], vm.AvailableModes);
+        Assert.False(vm.IsDtsAvailable);
+        Assert.False(vm.IsWindowsSonicAvailable);
+        Assert.True(vm.IsHeSuViAvailable);
+        Assert.False(vm.HasSystemSpatialModes);
+        Assert.DoesNotContain("Windows Spatial Sound", vm.ModeSelectionDescription);
+        Assert.Contains("PipeWire", vm.ModeSelectionDescription);
+
+        vm.SelectedModeIndex = 1;
+        Assert.Equal(SpatialMode.HeSuVi, vm.SelectedMode);
+        Assert.Equal("PipeWire", vm.ActiveEngineLabel);
+        Assert.DoesNotContain("Windows Spatial Sound", vm.ActiveModeExplanation);
+        Assert.Contains("PipeWire", vm.ActiveModeExplanation);
+
+        spatial.Modes = [SpatialMode.Off];
+        await vm.RefreshAvailableModesAsync();
+        Assert.Equal([SpatialMode.Off], vm.AvailableModes);
+        Assert.Equal(-1, vm.SelectedModeIndex);
+    }
+
+    [Fact]
+    public async Task AudioEqAndMicrophoneViewModels_CatchAudioBackendExceptionAndReportError()
+    {
+        var endpoints = new FailingAudioEndpoints();
+        var dsp = new StubDspWriter();
+        var applier = new ProfileApplierService(dsp, new StubSpatialService());
+        var dispatcher = new SyncDispatcher();
+
+        string? eqErrorTitle = null;
+        string? micErrorTitle = null;
+
+        using var audioEq = new AudioEqViewModel(endpoints, applier, dispatcher, TimeSpan.Zero)
+        {
+            StatusReporter = (title, _, isError) =>
+            {
+                if (isError)
+                {
+                    eqErrorTitle = title;
+                }
+            },
+        };
+
+        using var mic = new MicrophoneViewModel(endpoints, applier, dispatcher, new StubTimer(), TimeSpan.Zero)
+        {
+            StatusReporter = (title, _, isError) =>
+            {
+                if (isError)
+                {
+                    micErrorTitle = title;
+                }
+            },
+        };
+
+        endpoints.PlaybackEndpoint = new AudioEndpointInfo("pb-1", "Headset Out", true);
+        endpoints.CaptureEndpoint = new AudioEndpointInfo("cap-1", "Headset Mic", true);
+
+        await audioEq.RefreshPlaybackEndpointAsync();
+        await mic.RefreshCaptureEndpointAsync();
+
+        endpoints.ThrowOnWrite = new AudioBackendException("Audio endpoint unavailable", unchecked((int)0x88890004));
+
+        audioEq.PlaybackVolumePercent = 42;
+        mic.MicVolumePercent = 64;
+        DateTime errorDeadline = DateTime.UtcNow.AddSeconds(2);
+        while ((eqErrorTitle is null || micErrorTitle is null) && DateTime.UtcNow < errorDeadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.Equal("Playback Volume Error", eqErrorTitle);
+        Assert.Equal("Microphone Volume Error", micErrorTitle);
     }
 
     [Fact]
@@ -260,9 +345,49 @@ public sealed class PassCPresentationTests
         }
     }
 
+    private sealed class FakeBackendTools(string configuratorPath) : IAudioBackendToolsService
+    {
+        public string? DspBackendInstallUrl => null;
+        public string? InstallDspBackendLabel => null;
+        public bool SupportsExternalConfigurator => true;
+        public string ExternalConfiguratorLabel => "Open Configurator";
+        public string? ResolveExternalConfiguratorPath(string? dspBackendPath) => configuratorPath;
+        public bool SupportsSpatialToolInstall => false;
+        public string? SpatialToolExecutableFileName => null;
+        public string? GetSuggestedSpatialToolSearchDirectory(string? currentSpatialToolPath) => null;
+        public AudioBackendToolResult InstallSpatialTool(string selectedSourcePath) =>
+            new(false, "Unsupported", "Unsupported", IsError: false);
+    }
+
+    private sealed class FailingAudioEndpoints : IAudioEndpointService
+    {
+        public AudioEndpointInfo? PlaybackEndpoint { get; set; }
+        public AudioEndpointInfo? CaptureEndpoint { get; set; }
+        public Exception? ThrowOnWrite { get; set; }
+#pragma warning disable CS0067
+        public event EventHandler<AudioVolumeChangedEventArgs>? EndpointVolumeChanged;
+        public event EventHandler? EndpointsChanged;
+#pragma warning restore CS0067
+        public void SetAudioTarget(HeadsetAudioTarget audioTarget) { }
+        public Task<IReadOnlyList<AudioEndpointInfo>> GetPlaybackEndpointsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<AudioEndpointInfo>>(PlaybackEndpoint is null ? [] : [PlaybackEndpoint]);
+        public Task<IReadOnlyList<AudioEndpointInfo>> GetCaptureEndpointsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<AudioEndpointInfo>>(CaptureEndpoint is null ? [] : [CaptureEndpoint]);
+        public Task<AudioEndpointInfo?> FindHeadsetPlaybackEndpointAsync(CancellationToken ct = default) => Task.FromResult(PlaybackEndpoint);
+        public Task<AudioEndpointInfo?> FindHeadsetCaptureEndpointAsync(CancellationToken ct = default) => Task.FromResult(CaptureEndpoint);
+        public Task<float> GetMasterVolumeAsync(string id, CancellationToken ct = default) => Task.FromResult(0.5f);
+        public Task SetMasterVolumeAsync(string id, float scalar, CancellationToken ct = default) => ThrowOnWrite is not null ? Task.FromException(ThrowOnWrite) : Task.CompletedTask;
+        public Task<bool> GetMuteAsync(string id, CancellationToken ct = default) => Task.FromResult(false);
+        public Task SetMuteAsync(string id, bool muted, CancellationToken ct = default) => ThrowOnWrite is not null ? Task.FromException(ThrowOnWrite) : Task.CompletedTask;
+        public float GetPeakLevel(string id) => 0f;
+        public float GetHeadsetMicPeakLevel() => 0f;
+        public void Dispose() { }
+    }
+
     private sealed class StubPrereqs(bool apoInstalled, bool hasIncludes, string apoPath = @"C:\APO") : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(apoInstalled, apoPath, hasIncludes, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", apoInstalled, apoPath, hasIncludes, true, @"C:\rnnoise.dll", true, @"C:\svv.exe", [])
+        {
+            DspBackendShortName = "APO",
+        };
     }
 
     private sealed class StubStore : IProfileStore
@@ -311,11 +436,13 @@ public sealed class PassCPresentationTests
 
     private sealed class StubSpatialService : ISpatialAudioService
     {
+        public IReadOnlyList<SpatialMode> Modes { get; set; } =
+            [SpatialMode.Off, SpatialMode.DtsHeadphoneX, SpatialMode.WindowsSonic, SpatialMode.HeSuVi];
         public void SetAudioTarget(HeadsetAudioTarget audioTarget) { }
         public void SetResolvedPlaybackEndpoint(AudioEndpointInfo? playbackEndpoint) { }
         public Task<SpatialMode> GetActiveModeAsync(CancellationToken ct = default) => Task.FromResult(SpatialMode.Off);
         public Task<SpatialSwitchResult> SetModeAsync(SpatialMode mode, CancellationToken ct = default) => Task.FromResult(new SpatialSwitchResult(true, mode, ExitCode: 0));
-        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SpatialMode>>([]);
+        public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken ct = default) => Task.FromResult(Modes);
     }
 
     private sealed class StubHeadsetDriver(

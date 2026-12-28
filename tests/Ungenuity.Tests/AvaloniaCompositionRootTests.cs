@@ -1,15 +1,13 @@
 using Microsoft.Extensions.DependencyInjection;
 using Ungenuity.App.Avalonia.Services;
 using Ungenuity.App.Avalonia.Services.Fallback;
-using Ungenuity.Audio.Windows.Diagnostics;
-using Ungenuity.Audio.Windows.Dsp;
-using Ungenuity.Audio.Windows.Endpoints;
-using Ungenuity.Audio.Windows.Input;
-using Ungenuity.Audio.Windows.Profiles;
-using Ungenuity.Audio.Windows.Spatial;
+using Ungenuity.Audio.Linux.Diagnostics;
+using Ungenuity.Audio.Linux.Dsp;
+using Ungenuity.Audio.Linux.Endpoints;
+using Ungenuity.Audio.Linux.Process;
+using Ungenuity.Audio.Linux.Spatial;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
-using Ungenuity.Hardware.Hid.Drivers;
 using Ungenuity.Presentation.Services;
 using Ungenuity.Presentation.ViewModels;
 
@@ -43,9 +41,10 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.IsType<NoOpDspConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
         Assert.IsType<NoOpSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
         Assert.IsType<NoOpAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
+        Assert.Same(NoOpAudioBackendToolsService.Instance, provider.GetRequiredService<IAudioBackendToolsService>());
         Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
         Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
-        Assert.IsType<FallbackJsonProfileStore>(provider.GetRequiredService<IProfileStore>());
+        Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
 
         var shell = provider.GetRequiredService<IPlatformShellService>();
         Assert.False(shell.SupportsLaunchOnStartup);
@@ -59,37 +58,183 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.Equal(4, mainVm.Profiles.Count);
         Assert.NotNull(mainVm.SelectedProfile);
         Assert.NotEmpty(mainVm.DeviceDiagnostics.DiagnosticWarnings);
+        Assert.False(mainVm.DeviceDiagnostics.ShowInstallDspBackendButton);
+        Assert.False(mainVm.DeviceDiagnostics.ShowExternalConfiguratorButton);
+        Assert.False(mainVm.DeviceDiagnostics.SupportsSpatialTool);
+        Assert.Equal([SpatialMode.Off], mainVm.SpatialAudio.AvailableModes);
 
         // Exercising startup toggle, EQ bypass, and clipboard copy in fallback mode must not throw.
-        mainVm.DeviceDiagnostics.LaunchOnWindowsStartup = true;
+        mainVm.DeviceDiagnostics.LaunchOnStartup = true;
         mainVm.AudioEq.IsEqBypassed = true;
         await mainVm.DeviceDiagnostics.CopyHidTraceLogPathCommand.ExecuteAsync(null);
         await shell.CopyTextToClipboardAsync("test");
     }
 
     [Fact]
-    public async Task WindowsCompositionRoot_ResolvesLiveDriversAudioAndProfileStore()
+    public void AvaloniaFileDialogService_ResolvesOsAwareDefaultWavDirectoryAndExecutableFilters()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
+        var winDir = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: true,
+            directoryExists: path => path.Contains("EqualizerAPO", StringComparison.OrdinalIgnoreCase),
+            programFilesPath: @"C:\Program Files");
+        Assert.Equal(Path.Combine(@"C:\Program Files", "EqualizerAPO", "config", "HeSuVi"), winDir);
 
+        var linuxConfigDir = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: false,
+            directoryExists: path => path.Contains("ungenuity", StringComparison.OrdinalIgnoreCase),
+            xdgConfigHome: "/home/tester/.config",
+            myMusicPath: "/home/tester/Music",
+            userProfilePath: "/home/tester");
+        Assert.Equal(Path.Combine("/home/tester/.config", "ungenuity", "hesuvi"), linuxConfigDir);
+
+        var linuxMusicFallback = AvaloniaFileDialogService.ResolveDefaultWavDirectory(
+            initialDirectory: null,
+            isWindows: false,
+            directoryExists: path => path == "/home/tester/Music",
+            xdgConfigHome: "/home/tester/.config",
+            myMusicPath: "/home/tester/Music",
+            userProfilePath: "/home/tester");
+        Assert.Equal("/home/tester/Music", linuxMusicFallback);
+
+        var winTypes = AvaloniaFileDialogService.BuildExecutableFileTypes("SoundVolumeView.exe", isWindows: true);
+        Assert.Contains("*.exe", winTypes[0].Patterns!);
+
+        var linuxTypes = AvaloniaFileDialogService.BuildExecutableFileTypes("pw-cli", isWindows: false);
+        Assert.DoesNotContain("*.exe", linuxTypes[0].Patterns!);
+        Assert.Contains("pw-cli", linuxTypes[0].Patterns!);
+        Assert.Contains("*", linuxTypes[0].Patterns!);
+    }
+
+    [Theory]
+    [InlineData(false, true, false, true)]
+    [InlineData(false, false, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, false, false, false)]
+    public void ShouldEnableStartupIntegration_ReturnsTrueOnlyForLiveWindowsOrLinux(
+        bool forceFallbackPlatform,
+        bool isWindows,
+        bool isLinux,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            AvaloniaCompositionRoot.ShouldEnableStartupIntegration(forceFallbackPlatform, isWindows, isLinux));
+    }
+
+    [Fact]
+    public void AvaloniaPlatformShellService_SupportsLaunchOnStartup_RespectsEnableStartupIntegrationForLinuxAndFallback()
+    {
+        string autostartDir = Path.Combine(_tempDir, "autostart");
+
+        var linuxLiveWithOverride = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: true,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            linuxAutostartDirectoryOverride: autostartDir,
+            isLinuxOverride: true);
+        Assert.True(linuxLiveWithOverride.SupportsLaunchOnStartup);
+
+        var linuxLiveDefaultXdg = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: true,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            isLinuxOverride: true);
+        Assert.True(linuxLiveDefaultXdg.SupportsLaunchOnStartup);
+
+        var linuxFallback = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: false,
+            executablePathOverride: "/opt/ungenuity/Ungenuity",
+            linuxAutostartDirectoryOverride: autostartDir,
+            isLinuxOverride: true);
+        Assert.False(linuxFallback.SupportsLaunchOnStartup);
+
+        var defaultFallback = new AvaloniaPlatformShellService(
+            topLevelProvider: static () => null,
+            enableStartupIntegration: false);
+        Assert.False(defaultFallback.SupportsLaunchOnStartup);
+    }
+
+    [Fact]
+    public async Task LiveCompositionRoot_OnNet10_UsesSharedJsonProfileStoreAndMatchesPlatformStartupSupport()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "live-profiles.json");
         await using ServiceProvider provider = AvaloniaCompositionRoot.BuildServiceProvider(
-            forceFallbackPlatform: false);
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath);
 
-        var wiredDriver = Assert.IsType<Cloud3WiredDriver>(provider.GetRequiredService<IHeadsetDriver>());
-        Assert.Same(provider.GetRequiredService<IHidTraceLogger>(), wiredDriver.TraceLogger);
-        Assert.IsType<EqualizerApoConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
-        Assert.IsType<WindowsAudioEndpointService>(provider.GetRequiredService<IAudioEndpointService>());
-        Assert.IsType<WindowsRawInputShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
-        Assert.IsType<WindowsShortcutAudioCueService>(provider.GetRequiredService<IShortcutAudioCueService>());
-        Assert.IsType<SpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
-        Assert.IsType<AudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
         Assert.IsType<JsonProfileStore>(provider.GetRequiredService<IProfileStore>());
-        Assert.IsType<ProfileApplierService>(provider.GetRequiredService<IProfileApplierService>());
+        Assert.Equal(
+            OperatingSystem.IsLinux(),
+            provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
+    }
+
+    [Fact]
+    public async Task LinuxLiveCompositionRoot_ResolvesPipeWireServicesWithoutRunningDaemon()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "linux-live-profiles.json");
+        await using ServiceProvider provider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath,
+            isLinuxOverride: true);
+
+        Assert.IsType<DisconnectedHeadsetDriver>(provider.GetRequiredService<IHeadsetDriver>());
+        Assert.IsType<LinuxProcessRunner>(provider.GetRequiredService<ILinuxProcessRunner>());
+        Assert.IsType<PipeWireEndpointService>(provider.GetRequiredService<IAudioEndpointService>());
+        Assert.IsType<PipeWireDspConfigWriter>(provider.GetRequiredService<IDspConfigWriter>());
+        Assert.IsType<PipeWireSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
+        Assert.IsType<LinuxAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
+        Assert.IsType<LinuxAudioBackendToolsService>(provider.GetRequiredService<IAudioBackendToolsService>());
+        var shortcutService = Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
+        Assert.False(shortcutService.IsSupported);
+        Assert.False(shortcutService.IsEnabled);
+        Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
         Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
         Assert.NotNull(provider.GetRequiredService<MainViewModel>());
+    }
+
+    [Fact]
+    public async Task LinuxLiveCompositionRoot_HidesCustomKeybindsNavAndUsesNoOpShortcutsWithoutBackgroundTasks()
+    {
+        string profileStorePath = Path.Combine(_tempDir, "linux-noop-shortcuts-profiles.json");
+        await using ServiceProvider linuxProvider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: false,
+            fallbackProfileStorePath: profileStorePath,
+            isLinuxOverride: true);
+
+        var shortcutService = Assert.IsType<NoOpGlobalShortcutService>(linuxProvider.GetRequiredService<IGlobalShortcutService>());
+        Assert.False(shortcutService.IsSupported);
+        Assert.False(shortcutService.IsEnabled);
+        Assert.Same(NoOpShortcutAudioCueService.Instance, linuxProvider.GetRequiredService<IShortcutAudioCueService>());
+
+        var linuxMainVm = linuxProvider.GetRequiredService<MainViewModel>();
+        Assert.False(linuxMainVm.ShowCustomKeybindsNav);
+        Assert.False(linuxMainVm.IsShortcutsSupported);
+        Assert.False(linuxMainVm.CustomKeybinds.IsShortcutsSupported);
+
+        linuxMainVm.NavigateToTabCommand.Execute(MainViewModel.CustomKeybindsTabIndex);
+        Assert.Equal(0, linuxMainVm.SelectedTabIndex);
+        linuxMainVm.NavigateToTabCommand.Execute(6);
+        Assert.Equal(6, linuxMainVm.SelectedTabIndex);
+
+        linuxMainVm.Shortcuts.Initialize();
+        linuxMainVm.Shortcuts.SetEnabled(true);
+        Assert.Null(await linuxMainVm.Shortcuts.CaptureNextTriggerAsync());
+        Assert.False(shortcutService.IsEnabled);
+
+        string fallbackProfileStorePath = Path.Combine(_tempDir, "non-linux-fallback-profiles.json");
+        await using ServiceProvider nonLinuxFallbackProvider = AvaloniaCompositionRoot.BuildServiceProviderCore(
+            forceFallbackPlatform: true,
+            fallbackProfileStorePath: fallbackProfileStorePath,
+            isLinuxOverride: false);
+
+        var fallbackMainVm = nonLinuxFallbackProvider.GetRequiredService<MainViewModel>();
+        Assert.True(fallbackMainVm.ShowCustomKeybindsNav);
+        fallbackMainVm.NavigateToTabCommand.Execute(MainViewModel.CustomKeybindsTabIndex);
+        Assert.Equal(MainViewModel.CustomKeybindsTabIndex, fallbackMainVm.SelectedTabIndex);
     }
 
     [Fact]

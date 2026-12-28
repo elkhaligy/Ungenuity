@@ -20,12 +20,12 @@
             <TextBlock Classes="secondary-text"
                        Foreground="{DynamicResource TextMuted}"
                        TextWrapping="Wrap"
-                       Text="System-wide custom keyboard and mouse keybinds are supported on Windows only." />
+                       Text="{Binding CustomKeybinds.UnavailableReason}" />
           </StackPanel>
           <controls:StatusPill Grid.Column="1"
                                Classes="compact"
                                Tone="Muted"
-                               Content="Windows Only" />
+                               Content="{Binding CustomKeybinds.UnavailableBadgeText}" />
         </Grid>
       </Border>
 
@@ -155,7 +155,7 @@
       <Border Classes="info-strip">
         <TextBlock Classes="secondary-text"
                    TextWrapping="Wrap"
-                   Text="Note: Keybinds won't work while an Administrator window is focused unless Ungenuity is also run as Administrator." />
+                   Text="{Binding CustomKeybinds.PlatformNote}" />
       </Border>
 
     </StackPanel>

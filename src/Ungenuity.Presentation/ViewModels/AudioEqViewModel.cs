@@ -57,7 +57,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
 
     public Action<string, string, bool>? StatusReporter { get; set; }
 
-    public Action<string>? ApoMissingReporter { get; set; }
+    public Action<string>? DspBackendMissingReporter { get; set; }
 
     [ObservableProperty]
     public partial double PlaybackVolumePercent { get; set; }
@@ -404,15 +404,16 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
 
         if (!result.Succeeded)
         {
-            if (result.IsApoMissing)
+            if (result.IsDspBackendMissing)
             {
-                _dispatcher.Invoke(() => ApoMissingReporter?.Invoke(result.RequiredFeatureName ?? "Software EQ"));
+                _dispatcher.Invoke(() => DspBackendMissingReporter?.Invoke(result.RequiredFeatureName ?? "Software EQ"));
             }
             else
             {
+                string backendName = string.IsNullOrWhiteSpace(result.DspBackendName) ? "Audio DSP" : result.DspBackendName;
                 ReportStatus(
-                    "Equalizer APO Write Failed",
-                    result.ErrorMessage ?? "Unable to write playback EQ config. Ensure Equalizer APO config folder is writable.",
+                    $"{backendName} Write Failed",
+                    result.ErrorMessage ?? "Unable to write playback EQ config. Ensure the DSP configuration folder is writable.",
                     isError: true);
             }
         }
@@ -430,7 +431,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         {
             await _audioEndpointService.SetMasterVolumeAsync(endpointId, scalar).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or InvalidCastException or ObjectDisposedException)
+        catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
         {
             ReportStatus("Playback Volume Error", ex.Message, isError: true);
         }
@@ -442,7 +443,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         {
             await _audioEndpointService.SetMuteAsync(endpointId, muted).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or InvalidCastException or ObjectDisposedException)
+        catch (Exception ex) when (ex is InvalidOperationException or AudioBackendException or InvalidCastException or ObjectDisposedException)
         {
             ReportStatus("Playback Mute Error", ex.Message, isError: true);
         }

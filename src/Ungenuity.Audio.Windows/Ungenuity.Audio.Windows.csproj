@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="Ungenuity.Tests" />
+    <InternalsVisibleTo Include="Ungenuity.Tests.Windows" />
   </ItemGroup>
 
 </Project>

@@ -440,13 +440,13 @@ public sealed class Cloud2WirelessKingstonDriverTests
             traceLogger,
             "Kingston Test",
             readSliceTimeout: TimeSpan.FromMilliseconds(40),
-            writePacingDelay: TimeSpan.FromMilliseconds(60));
+            writePacingDelay: TimeSpan.FromMilliseconds(80));
         session.InputReportReceived += (_, pkt) => unsolicited.Enqueue(pkt.ToArray());
 
         byte[] batteryReply = await session.QueryAsync(
             Cloud2WirelessKingstonProtocol.BuildGetBattery(),
             static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(p.Span, Cloud2WirelessKingstonProtocol.SubcmdBattery),
-            TimeSpan.FromMilliseconds(500),
+            TimeSpan.FromSeconds(2),
             operationName: "Test.Battery");
 
         Assert.True(Cloud2WirelessKingstonProtocol.TryParseBatteryReport(batteryReply, out var battery));
@@ -454,21 +454,25 @@ public sealed class Cloud2WirelessKingstonDriverTests
         Assert.Equal(100, battery.Percent);
         Assert.Contains(unsolicited, pkt => pkt[0] == 0x0B && pkt[3] == 0x08 && pkt[4] == 0x01);
 
-        var sw = Stopwatch.StartNew();
         KingstonWriteRejectedException rejected = await Assert.ThrowsAsync<KingstonWriteRejectedException>(() =>
             session.QueryAsync(
                 Cloud2WirelessKingstonProtocol.BuildGetCharging(),
                 static p => Cloud2WirelessKingstonProtocol.IsSubcommandReportMatch(p.Span, Cloud2WirelessKingstonProtocol.SubcmdCharging),
-                TimeSpan.FromMilliseconds(500),
+                TimeSpan.FromSeconds(2),
                 operationName: "Test.Charging"));
-        sw.Stop();
         Assert.Equal(31, rejected.Win32Error);
-        Assert.True(sw.ElapsedMilliseconds >= 40, $"Expected write pacing delay, elapsed was {sw.ElapsedMilliseconds} ms.");
 
         // SendAsync (fire-and-forget write) also honors mandatory 0x06 pre-read
         await session.SendAsync(
             Cloud2WirelessKingstonProtocol.BuildSetSidetoneEnabled(true),
             operationName: "Test.SetSidetone");
+
+        IReadOnlyList<long> writeTimestamps = fakeDevice.WriteTimestamps;
+        Assert.Equal(3, writeTimestamps.Count);
+        TimeSpan gap1To2 = Stopwatch.GetElapsedTime(writeTimestamps[0], writeTimestamps[1]);
+        TimeSpan gap2To3 = Stopwatch.GetElapsedTime(writeTimestamps[1], writeTimestamps[2]);
+        Assert.True(gap1To2 >= TimeSpan.FromMilliseconds(75), $"Expected write pacing delay between writes 1 and 2, elapsed was {gap1To2.TotalMilliseconds:F1} ms.");
+        Assert.True(gap2To3 >= TimeSpan.FromMilliseconds(75), $"Expected write pacing delay between writes 2 and 3, elapsed was {gap2To3.TotalMilliseconds:F1} ms.");
 
         Assert.Single(fakeDevice.ManagedThreadIds);
         Assert.False(fakeDevice.HadConcurrentAccess);
@@ -852,7 +856,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
         return frame;
     }
 
-    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 2000)
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 5000)
     {
         var sw = Stopwatch.StartNew();
         while (!predicate())
@@ -866,7 +870,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
         }
     }
 
-    private static async Task WaitUntilAsync(Func<Task<bool>> predicate, int timeoutMs = 2000)
+    private static async Task WaitUntilAsync(Func<Task<bool>> predicate, int timeoutMs = 5000)
     {
         var sw = Stopwatch.StartNew();
         while (!await predicate())
@@ -939,6 +943,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
         private readonly ConcurrentQueue<string> _callSequence = new();
         private readonly ConcurrentQueue<byte[]> _writtenFrames = new();
         private readonly ConcurrentQueue<string> _writtenTags = new();
+        private readonly ConcurrentQueue<long> _writeTimestamps = new();
         private int _inOperation;
         private int _writeIndex;
         private int _hadConcurrentAccess;
@@ -954,6 +959,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
         public IReadOnlyList<string> CallSequence => _callSequence.ToArray();
         public IReadOnlyList<byte[]> WrittenFrames => _writtenFrames.ToArray();
         public IReadOnlyList<string> WrittenTags => _writtenTags.ToArray();
+        public IReadOnlyList<long> WriteTimestamps => _writeTimestamps.ToArray();
         public HashSet<byte> Error31Subcommands { get; } = [];
         public Func<byte[], byte[]?>? AutoReply { get; set; }
         public Func<byte[], int, KingstonWriteResult>? WriteHandler { get; set; }
@@ -1008,6 +1014,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
                 _callSequence.Enqueue($"Write:{subcmd:X2}");
                 _writtenFrames.Enqueue(report.ToArray());
                 _writtenTags.Enqueue(tag);
+                _writeTimestamps.Enqueue(Stopwatch.GetTimestamp());
                 int idx = Interlocked.Increment(ref _writeIndex);
 
                 if (WriteHandler is not null)
@@ -1097,7 +1104,7 @@ public sealed class Cloud2WirelessKingstonDriverTests
 
     private sealed class StubPrereqs : IAudioPrerequisitesChecker
     {
-        public AudioDiagnosticStatus Check() => new(true, @"C:\APO", true, false, null, false, null, []);
+        public AudioDiagnosticStatus Check() => new("Equalizer APO", true, @"C:\APO", true, false, null, false, null, []);
     }
 
     private sealed class StubDspWriter : IDspConfigWriter

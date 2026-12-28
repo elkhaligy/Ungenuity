@@ -9,6 +9,11 @@ public sealed partial class CustomKeybindsViewModel : ObservableObject, IDisposa
 {
     private const string SidetoneCapabilityNoteText =
         "Current headset does not support sidetone toggle (saved binding is preserved).";
+    private const string DefaultUnavailableReason =
+        "System-wide custom keyboard and mouse keybinds are unavailable on this platform.";
+    private const string DefaultUnavailableBadgeText = "Unavailable";
+    private const string DefaultPlatformNote =
+        "Note: Keybinds won't work while an Administrator window is focused unless Ungenuity is also run as Administrator.";
 
     private readonly ShortcutDispatcher _shortcuts;
     private readonly DeviceDiagnosticsViewModel _deviceDiagnostics;
@@ -87,6 +92,21 @@ public sealed partial class CustomKeybindsViewModel : ObservableObject, IDisposa
     public IReadOnlyList<CustomKeybindItemViewModel> Items { get; }
 
     public bool IsShortcutsSupported => _shortcuts.IsSupported;
+
+    public string UnavailableReason =>
+        string.IsNullOrWhiteSpace(_shortcuts.UnavailableReason)
+            ? DefaultUnavailableReason
+            : _shortcuts.UnavailableReason;
+
+    public string UnavailableBadgeText =>
+        string.IsNullOrWhiteSpace(_shortcuts.UnavailableBadgeText)
+            ? DefaultUnavailableBadgeText
+            : _shortcuts.UnavailableBadgeText;
+
+    public string PlatformNote =>
+        string.IsNullOrWhiteSpace(_shortcuts.PlatformNote)
+            ? DefaultPlatformNote
+            : _shortcuts.PlatformNote;
 
     public bool IsShortcutsEnabled
     {
@@ -357,6 +377,9 @@ public sealed partial class CustomKeybindsViewModel : ObservableObject, IDisposa
         RecomputeConflicts();
 
         OnPropertyChanged(nameof(IsShortcutsSupported));
+        OnPropertyChanged(nameof(UnavailableReason));
+        OnPropertyChanged(nameof(UnavailableBadgeText));
+        OnPropertyChanged(nameof(PlatformNote));
         OnPropertyChanged(nameof(IsShortcutsEnabled));
         OnPropertyChanged(nameof(IsAudioCuesEnabled));
         OnPropertyChanged(nameof(AreBindingsEditable));

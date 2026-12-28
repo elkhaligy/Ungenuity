@@ -54,7 +54,7 @@ public sealed class EqStatusKindToToneConverter : IValueConverter
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
         value switch
         {
-            EqStatusKind.ApoActive => StatusPillTone.Success,
+            EqStatusKind.DspActive => StatusPillTone.Success,
             EqStatusKind.HardwareEq => StatusPillTone.Info,
             EqStatusKind.Bypassed => StatusPillTone.Warning,
             _ => StatusPillTone.Muted,
@@ -151,7 +151,14 @@ public sealed class SpatialModeToIconConverter : IValueConverter
 {
     public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
     {
-        string key = value switch
+        SpatialMode? mode = value switch
+        {
+            SpatialMode m => m,
+            SpatialModeOption option => option.Mode,
+            _ => null,
+        };
+
+        string key = mode switch
         {
             SpatialMode.DtsHeadphoneX => "IconSpatial",
             SpatialMode.WindowsSonic => "IconSpeakerOn",

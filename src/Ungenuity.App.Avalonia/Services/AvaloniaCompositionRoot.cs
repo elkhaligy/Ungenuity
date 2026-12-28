@@ -13,8 +13,13 @@ using Ungenuity.Audio.Windows.Diagnostics;
 using Ungenuity.Audio.Windows.Dsp;
 using Ungenuity.Audio.Windows.Endpoints;
 using Ungenuity.Audio.Windows.Input;
-using Ungenuity.Audio.Windows.Profiles;
 using Ungenuity.Audio.Windows.Spatial;
+#else
+using Ungenuity.Audio.Linux.Diagnostics;
+using Ungenuity.Audio.Linux.Dsp;
+using Ungenuity.Audio.Linux.Endpoints;
+using Ungenuity.Audio.Linux.Process;
+using Ungenuity.Audio.Linux.Spatial;
 #endif
 
 namespace Ungenuity.App.Avalonia.Services;
@@ -27,32 +32,58 @@ public static class AvaloniaCompositionRoot
         Action? requestShowWindow = null,
         Action? requestExitApplication = null,
         bool forceFallbackPlatform = false,
-        string? fallbackProfileStorePath = null)
+        string? fallbackProfileStorePath = null) =>
+        BuildServiceProviderCore(
+            hidTraceEnabled,
+            topLevelProvider,
+            requestShowWindow,
+            requestExitApplication,
+            forceFallbackPlatform,
+            fallbackProfileStorePath,
+            isLinuxOverride: null);
+
+    internal static ServiceProvider BuildServiceProviderCore(
+        bool hidTraceEnabled = false,
+        Func<TopLevel?>? topLevelProvider = null,
+        Action? requestShowWindow = null,
+        Action? requestExitApplication = null,
+        bool forceFallbackPlatform = false,
+        string? fallbackProfileStorePath = null,
+        bool? isLinuxOverride = null)
     {
         var services = new ServiceCollection();
         Func<TopLevel?> resolvedTopLevelProvider = topLevelProvider ?? (static () => null);
 
-#if WINDOWS
-        bool useWindowsLiveServices = !forceFallbackPlatform && OperatingSystem.IsWindows();
-#else
-        bool useWindowsLiveServices = false;
-        _ = forceFallbackPlatform;
-#endif
+        bool effectiveIsLinux = isLinuxOverride ?? OperatingSystem.IsLinux();
+        bool enableStartupIntegration = ShouldEnableStartupIntegration(
+            forceFallbackPlatform,
+            OperatingSystem.IsWindows(),
+            effectiveIsLinux);
 
         services.AddSingleton<IHidTraceLogger>(_ => new FileHidTraceLogger(enabled: hidTraceEnabled));
 
 #if WINDOWS
-        if (useWindowsLiveServices)
+        if (!forceFallbackPlatform && OperatingSystem.IsWindows())
         {
             RegisterWindowsLiveServices(services);
         }
         else
         {
-            RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform, fallbackProfileStorePath);
+            RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform);
         }
 #else
-        RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform, fallbackProfileStorePath);
+        if (!forceFallbackPlatform && effectiveIsLinux)
+        {
+            RegisterLinuxLiveServices(services);
+        }
+        else
+        {
+            RegisterFallbackPlatformServices(services, allowHidDiscovery: !forceFallbackPlatform);
+        }
 #endif
+
+        services.AddSingleton(_ => new JsonProfileStore(fallbackProfileStorePath));
+        services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<JsonProfileStore>());
 
         services.AddSingleton<IAppSettingsStore>(_ =>
         {
@@ -80,7 +111,8 @@ public static class AvaloniaCompositionRoot
             resolvedTopLevelProvider,
             requestShowWindow,
             requestExitApplication,
-            enableWindowsStartup: useWindowsLiveServices));
+            enableStartupIntegration: enableStartupIntegration,
+            isLinuxOverride: isLinuxOverride));
         services.AddSingleton<IProfileApplierService>(sp => new ProfileApplierService(
             sp.GetRequiredService<IDspConfigWriter>(),
             sp.GetRequiredService<ISpatialAudioService>(),
@@ -103,7 +135,8 @@ public static class AvaloniaCompositionRoot
             sp.GetRequiredService<IUiDispatcher>(),
             fileDialogService: sp.GetRequiredService<IFileDialogService>(),
             hidTraceLogger: sp.GetRequiredService<IHidTraceLogger>(),
-            appSettingsStore: sp.GetRequiredService<IAppSettingsStore>()));
+            appSettingsStore: sp.GetRequiredService<IAppSettingsStore>(),
+            backendTools: sp.GetRequiredService<IAudioBackendToolsService>()));
         services.AddSingleton(sp => new MainViewModel(
             sp.GetRequiredService<IHeadsetDriver>(),
             sp.GetRequiredService<IProfileStore>(),
@@ -122,11 +155,18 @@ public static class AvaloniaCompositionRoot
             shortcutAudioCueService: sp.GetRequiredService<IShortcutAudioCueService>())
         {
             MicrophoneTabIndex = 2,
+            ShowCustomKeybindsNav = !effectiveIsLinux,
         });
         services.AddSingleton(sp => new MainWindow(sp.GetRequiredService<MainViewModel>()));
 
         return services.BuildServiceProvider();
     }
+
+    internal static bool ShouldEnableStartupIntegration(
+        bool forceFallbackPlatform,
+        bool isWindows,
+        bool isLinux) =>
+        !forceFallbackPlatform && (isWindows || isLinux);
 
 #if WINDOWS
     private static void RegisterWindowsLiveServices(IServiceCollection services)
@@ -159,21 +199,44 @@ public static class AvaloniaCompositionRoot
             sp.GetRequiredService<EqualizerApoConfigWriter>(),
             sp.GetRequiredService<SpatialAudioService>()));
         services.AddSingleton<IAudioPrerequisitesChecker>(sp => sp.GetRequiredService<AudioPrerequisitesChecker>());
+        services.AddSingleton<WindowsAudioBackendToolsService>();
+        services.AddSingleton<IAudioBackendToolsService>(sp => sp.GetRequiredService<WindowsAudioBackendToolsService>());
         services.AddSingleton<WindowsAudioEndpointService>();
         services.AddSingleton<IAudioEndpointService>(sp => sp.GetRequiredService<WindowsAudioEndpointService>());
         services.AddSingleton<WindowsRawInputShortcutService>();
         services.AddSingleton<IGlobalShortcutService>(sp => sp.GetRequiredService<WindowsRawInputShortcutService>());
         services.AddSingleton<WindowsShortcutAudioCueService>();
         services.AddSingleton<IShortcutAudioCueService>(sp => sp.GetRequiredService<WindowsShortcutAudioCueService>());
-        services.AddSingleton<JsonProfileStore>();
-        services.AddSingleton<IProfileStore>(sp => sp.GetRequiredService<JsonProfileStore>());
+    }
+#else
+    private static void RegisterLinuxLiveServices(IServiceCollection services)
+    {
+        services.AddSingleton<IHeadsetDriver, DisconnectedHeadsetDriver>();
+        services.AddSingleton<IHeadsetDriverDiscovery>(sp =>
+            new SafeHeadsetDriverDiscovery(HeadsetDriverRegistry.CreateDefault(sp.GetRequiredService<IHidTraceLogger>())));
+
+        services.AddSingleton<ILinuxProcessRunner>(_ => new LinuxProcessRunner());
+        services.AddSingleton(sp => new PipeWireEndpointService(sp.GetRequiredService<ILinuxProcessRunner>()));
+        services.AddSingleton<IAudioEndpointService>(sp => sp.GetRequiredService<PipeWireEndpointService>());
+        services.AddSingleton(sp => new PipeWireDspConfigWriter(
+            sp.GetRequiredService<ILinuxProcessRunner>(),
+            sp.GetRequiredService<PipeWireEndpointService>()));
+        services.AddSingleton<IDspConfigWriter>(sp => sp.GetRequiredService<PipeWireDspConfigWriter>());
+        services.AddSingleton(sp => new PipeWireSpatialAudioService(sp.GetRequiredService<PipeWireDspConfigWriter>()));
+        services.AddSingleton<ISpatialAudioService>(sp => sp.GetRequiredService<PipeWireSpatialAudioService>());
+        services.AddSingleton(sp => new LinuxAudioPrerequisitesChecker(sp.GetRequiredService<ILinuxProcessRunner>()));
+        services.AddSingleton<IAudioPrerequisitesChecker>(sp => sp.GetRequiredService<LinuxAudioPrerequisitesChecker>());
+        services.AddSingleton(sp => new LinuxAudioBackendToolsService(sp.GetRequiredService<PipeWireDspConfigWriter>()));
+        services.AddSingleton<IAudioBackendToolsService>(sp => sp.GetRequiredService<LinuxAudioBackendToolsService>());
+
+        services.AddSingleton<IGlobalShortcutService, NoOpGlobalShortcutService>();
+        services.AddSingleton<IShortcutAudioCueService>(NoOpShortcutAudioCueService.Instance);
     }
 #endif
 
     private static void RegisterFallbackPlatformServices(
         IServiceCollection services,
-        bool allowHidDiscovery,
-        string? fallbackProfileStorePath)
+        bool allowHidDiscovery)
     {
         services.AddSingleton<IHeadsetDriver, DisconnectedHeadsetDriver>();
         services.AddSingleton<IHeadsetDriverDiscovery>(sp => allowHidDiscovery
@@ -183,9 +246,9 @@ public static class AvaloniaCompositionRoot
         services.AddSingleton<IDspConfigWriter, NoOpDspConfigWriter>();
         services.AddSingleton<ISpatialAudioService, NoOpSpatialAudioService>();
         services.AddSingleton<IAudioPrerequisitesChecker, NoOpAudioPrerequisitesChecker>();
+        services.AddSingleton<IAudioBackendToolsService>(NoOpAudioBackendToolsService.Instance);
         services.AddSingleton<IAudioEndpointService, NoOpAudioEndpointService>();
         services.AddSingleton<IGlobalShortcutService, NoOpGlobalShortcutService>();
         services.AddSingleton<IShortcutAudioCueService>(NoOpShortcutAudioCueService.Instance);
-        services.AddSingleton<IProfileStore>(_ => new FallbackJsonProfileStore(fallbackProfileStorePath));
     }
 }

@@ -61,6 +61,12 @@ public sealed class ShortcutDispatcher : IDisposable
 
     public bool IsSupported => _shortcutService.IsSupported;
 
+    public string? UnavailableReason => _shortcutService.UnavailableReason;
+
+    public string? UnavailableBadgeText => _shortcutService.UnavailableBadgeText;
+
+    public string? PlatformNote => _shortcutService.PlatformNote;
+
     public bool IsEnabled
     {
         get
@@ -125,6 +131,7 @@ public sealed class ShortcutDispatcher : IDisposable
 
         _spatialAudio.PropertyChanged += OnSpatialAudioPropertyChanged;
         _shortcutService.ShortcutTriggered += OnShortcutTriggered;
+        _shortcutService.AvailabilityChanged += OnShortcutAvailabilityChanged;
 
         ShortcutSettings settings = CurrentSettings;
         _shortcutService.UpdateConfiguration(settings.Enabled, settings.Bindings);
@@ -292,66 +299,33 @@ public sealed class ShortcutDispatcher : IDisposable
                 break;
 
             case ShortcutAction.ToggleSidetone:
-            {
-                bool? nextSidetone = null;
-                await _dispatcher.InvokeAsync(() =>
-                {
-                    if (!_disposed && _deviceDiagnostics.SupportsSidetoneToggle)
-                    {
-                        nextSidetone = !_deviceDiagnostics.SidetoneEnabled;
-                        _deviceDiagnostics.SidetoneEnabled = nextSidetone.Value;
-                    }
-                }).ConfigureAwait(false);
-
-                if (nextSidetone.HasValue)
-                {
-                    PlayCueIfEnabled(nextSidetone.Value ? ShortcutCueKind.Activated : ShortcutCueKind.Deactivated);
-                }
+                await ToggleBoolAsync(() => _deviceDiagnostics.SupportsSidetoneToggle
+                    ? !_deviceDiagnostics.SidetoneEnabled
+                    : null, v => _deviceDiagnostics.SidetoneEnabled = v, activateIsPositive: true).ConfigureAwait(false);
                 break;
-            }
 
             case ShortcutAction.ToggleEqBypass:
-            {
-                bool? nextBypassed = null;
-                await _dispatcher.InvokeAsync(() =>
-                {
-                    if (!_disposed)
-                    {
-                        nextBypassed = !_audioEq.IsEqBypassed;
-                        _audioEq.IsEqBypassed = nextBypassed.Value;
-                    }
-                }).ConfigureAwait(false);
-
-                if (nextBypassed.HasValue)
-                {
-                    PlayCueIfEnabled(nextBypassed.Value ? ShortcutCueKind.Deactivated : ShortcutCueKind.Activated);
-                }
+                await ToggleBoolAsync(() => !_audioEq.IsEqBypassed, v => _audioEq.IsEqBypassed = v, activateIsPositive: false).ConfigureAwait(false);
                 break;
-            }
 
             case ShortcutAction.ToggleRnNoise:
-            {
-                bool? nextRnNoise = null;
-                await _dispatcher.InvokeAsync(() =>
-                {
-                    if (!_disposed)
-                    {
-                        nextRnNoise = !_microphone.RnNoiseEnabled;
-                        _microphone.RnNoiseEnabled = nextRnNoise.Value;
-                    }
-                }).ConfigureAwait(false);
-
-                if (nextRnNoise.HasValue)
-                {
-                    PlayCueIfEnabled(nextRnNoise.Value ? ShortcutCueKind.Activated : ShortcutCueKind.Deactivated);
-                }
+                await ToggleBoolAsync(() => !_microphone.RnNoiseEnabled, v => _microphone.RnNoiseEnabled = v, activateIsPositive: true).ConfigureAwait(false);
                 break;
-            }
 
             case ShortcutAction.ToggleSpatialAudio:
                 await ToggleSpatialAudioAsync().ConfigureAwait(false);
                 break;
         }
+    }
+
+    private void OnShortcutAvailabilityChanged(object? sender, EventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnShortcutTriggered(object? sender, ShortcutTriggeredEventArgs e)
@@ -391,31 +365,62 @@ public sealed class ShortcutDispatcher : IDisposable
         }
     }
 
+    private async Task ToggleBoolAsync(Func<bool?> computeNext, Action<bool> apply, bool activateIsPositive)
+    {
+        bool? next = null;
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (!_disposed && computeNext() is { } value)
+            {
+                next = value;
+                apply(value);
+            }
+        }).ConfigureAwait(false);
+
+        if (next.HasValue)
+        {
+            bool activated = activateIsPositive ? next.Value : !next.Value;
+            PlayCueIfEnabled(activated ? ShortcutCueKind.Activated : ShortcutCueKind.Deactivated);
+        }
+    }
+
     private async Task ToggleMicMuteAsync()
     {
-        await _micMuteGate.WaitAsync().ConfigureAwait(false);
-        try
+        if (_disposed)
         {
-            if (_disposed)
-            {
-                return;
-            }
+            return;
+        }
 
+        bool? next = null;
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (!_disposed && _microphone.HasCaptureEndpoint)
+            {
+                next = !_microphone.IsMicMuted;
+                _microphone.ApplyMicMuteStateSilently(next.Value);
+            }
+        }).ConfigureAwait(false);
+
+        if (!next.HasValue)
+        {
             bool? current = await _audioEndpointService.GetCaptureMuteAsync().ConfigureAwait(false);
-            if (!current.HasValue)
+            if (!current.HasValue || _disposed)
             {
                 return;
             }
 
-            bool next = !current.Value;
-            await _audioEndpointService.SetCaptureMuteAsync(next).ConfigureAwait(false);
-            await _dispatcher.InvokeAsync(() => _microphone.ApplyMicMuteStateSilently(next)).ConfigureAwait(false);
-            PlayCueIfEnabled(next ? ShortcutCueKind.Deactivated : ShortcutCueKind.Activated);
+            next = !current.Value;
+            await _dispatcher.InvokeAsync(() =>
+            {
+                if (!_disposed)
+                {
+                    _microphone.ApplyMicMuteStateSilently(next.Value);
+                }
+            }).ConfigureAwait(false);
         }
-        finally
-        {
-            _micMuteGate.Release();
-        }
+
+        PlayCueIfEnabled(next.Value ? ShortcutCueKind.Deactivated : ShortcutCueKind.Activated);
+        await _audioEndpointService.SetCaptureMuteAsync(next.Value).ConfigureAwait(false);
     }
 
     private async Task PressPushToMuteAsync()
@@ -436,7 +441,9 @@ public sealed class ShortcutDispatcher : IDisposable
                 }
             }
 
-            bool? current = await _audioEndpointService.GetCaptureMuteAsync().ConfigureAwait(false);
+            bool? current = _microphone.HasCaptureEndpoint
+                ? _microphone.IsMicMuted
+                : await _audioEndpointService.GetCaptureMuteAsync().ConfigureAwait(false);
             if (!current.HasValue)
             {
                 return;
@@ -448,9 +455,9 @@ public sealed class ShortcutDispatcher : IDisposable
                 _pushToMuteActive = true;
             }
 
-            await _audioEndpointService.SetCaptureMuteAsync(true).ConfigureAwait(false);
             await _dispatcher.InvokeAsync(() => _microphone.ApplyMicMuteStateSilently(true)).ConfigureAwait(false);
             PlayCueIfEnabled(ShortcutCueKind.Deactivated);
+            await _audioEndpointService.SetCaptureMuteAsync(true).ConfigureAwait(false);
         }
         finally
         {
@@ -478,13 +485,14 @@ public sealed class ShortcutDispatcher : IDisposable
                 _pushToMuteActive = false;
             }
 
-            await _audioEndpointService.SetCaptureMuteAsync(restoreMuted).ConfigureAwait(false);
             await _dispatcher.InvokeAsync(() => _microphone.ApplyMicMuteStateSilently(restoreMuted)).ConfigureAwait(false);
 
             if (playCue)
             {
                 PlayCueIfEnabled(ShortcutCueKind.Activated);
             }
+
+            await _audioEndpointService.SetCaptureMuteAsync(restoreMuted).ConfigureAwait(false);
         }
         catch (ObjectDisposedException)
         {
@@ -521,11 +529,17 @@ public sealed class ShortcutDispatcher : IDisposable
             }
             else
             {
+                IReadOnlyList<SpatialMode> available = _spatialAudio.AvailableModes;
                 lock (_stateGate)
                 {
-                    targetMode = _lastNonOffSpatialMode == SpatialMode.Off
-                        ? SpatialMode.WindowsSonic
-                        : _lastNonOffSpatialMode;
+                    if (_lastNonOffSpatialMode != SpatialMode.Off && available.Contains(_lastNonOffSpatialMode))
+                    {
+                        targetMode = _lastNonOffSpatialMode;
+                    }
+                    else
+                    {
+                        targetMode = available.FirstOrDefault(static m => m != SpatialMode.Off);
+                    }
                 }
             }
         }).ConfigureAwait(false);
@@ -593,6 +607,7 @@ public sealed class ShortcutDispatcher : IDisposable
         {
             _spatialAudio.PropertyChanged -= OnSpatialAudioPropertyChanged;
             _shortcutService.ShortcutTriggered -= OnShortcutTriggered;
+            _shortcutService.AvailabilityChanged -= OnShortcutAvailabilityChanged;
         }
 
         if (shouldReleaseHold)

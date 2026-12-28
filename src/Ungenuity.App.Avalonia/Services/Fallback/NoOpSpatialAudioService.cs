@@ -27,7 +27,7 @@ public sealed class NoOpSpatialAudioService : ISpatialAudioService
             : new SpatialSwitchResult(
                 Succeeded: false,
                 RequestedMode: mode,
-                ErrorMessage: "Windows Spatial Sound is not available on this platform.");
+                ErrorMessage: "Spatial audio switching is not available on this platform.");
 
         return Task.FromResult(result);
     }
