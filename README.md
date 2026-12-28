@@ -1,6 +1,6 @@
 # Ungenuity
 
-A lightweight, open-source desktop utility for **HyperX USB & wireless headsets** built with C#, .NET 10, and **Avalonia 12** — replacing HyperX NGENUITY with native USB HID hardware controls, 10-band Equalizer APO DSP, RNNoise AI microphone noise cancellation, spatial audio switching, global custom keybinds, and instant profile management.
+A lightweight, open-source **Windows & Linux** desktop utility for **HyperX USB & wireless headsets** built with C#, .NET 10, and **Avalonia 12** — replacing HyperX NGENUITY with native USB HID hardware controls, 10-band software EQ (**Equalizer APO** on Windows / **PipeWire** on Linux), RNNoise AI microphone noise cancellation, spatial audio & HeSuVi, global custom keybinds (Windows), and instant profile management.
 
 Official **Windows `x64`** builds ship as an Inno Setup installer (`.exe`), and **Linux `x64`** builds ship as native `.deb`, `.rpm`, and `.pkg.tar.zst` packages on the [Releases](../../releases) page (with bundled RNNoise LADSPA plugin and automatic udev rules).
 
@@ -25,7 +25,7 @@ Official **Windows `x64`** builds ship as an Inno Setup installer (`.exe`), and 
 
 ## Supported Headsets
 
-All supported headsets include software 10-band EQ, mic DSP, spatial audio, and global custom keybinds on Windows (via Equalizer APO, Core Audio & SoundVolumeView) alongside native USB HID controls:
+All 5 supported headsets work on **both Windows and Linux** with native USB HID controls, 10-band software EQ, microphone DSP (RNNoise, high-pass filter, 3-band voice EQ, live metering), and HeSuVi spatial audio — plus DTS Headphone:X / Windows Sonic and global custom keybinds on Windows:
 
 | Model | VID:PID | Since | Native USB HID Controls |
 |---|---|---|---|
@@ -37,18 +37,20 @@ All supported headsets include software 10-band EQ, mic DSP, spatial audio, and 
 
 **Hardware Notes:**
 - **Cloud III Wired:** The inline mic-mute switch and volume wheel on the 3.5 mm cable are analog and do not emit USB HID events.
-- **Cloud III S Wireless:** Enabling **On-Device Hardware EQ** stores the 10-band curve in headset flash and automatically pauses Equalizer APO's software playback EQ (leaving Spatial Audio / HeSuVi and Mic DSP active) so EQ is never doubled.
+- **Cloud III S Wireless:** Enabling **On-Device Hardware EQ** stores the 10-band curve in headset flash and automatically pauses software playback EQ (Equalizer APO on Windows / PipeWire playback EQ on Linux), leaving Spatial Audio / HeSuVi and Mic DSP active so EQ is never doubled.
 - **Cloud Alpha Wireless:** Hardware sidetone is toggle-only over USB HID (`ON` / `OFF`, no hardware gain slider) and is automatically re-applied after headset power cycles.
 - **Cloud II Wireless (Kingston `0951:1718`):** Covers the **Kingston `0951:1718`** revision (newer HP `03F0` DTS revisions use a different protocol). Hardware sidetone is binary `ON` / `OFF` over USB HID (no hardware gain slider), while 7.1 Surround and hardware mic mute are live read-only status indicators driven by the earcup buttons.
 
 ## Features
 
-- **Global Custom Keybinds (Windows):** Background shortcuts powered by passive Win32 Raw Input (`RIDEV_INPUTSINK`) that work across apps and games without polling overhead. Bind single keys, up to two modifiers + one key (e.g., `Ctrl + Alt + D`), or universal mouse buttons (`Middle Click`, `Mouse4`, `Mouse5`) to **Toggle Mic Mute** (Core Audio endpoint), **Push-to-Mute Mic** (hold mode), **Toggle Sidetone**, **Toggle EQ Bypass**, **Toggle RNNoise**, and **Toggle Spatial Audio**. All shortcuts ship unbound by default and include a master/tray pause toggle plus optional synthesized PCM audio confirmation cues.
-- **10-Band Parametric Equalizer:** Interactive frequency curve and vertical sliders (`32 Hz – 16 kHz`), automatic negative preamp headroom to prevent clipping, and persistent **EQ Bypass** across restarts and profile switches.
-- **Optional Equalizer APO:** Completely optional if you only need hardware HID controls, global Mic Mute / Sidetone keybinds, or **On-Device Hardware EQ** (e.g., Cloud III S Wireless). Ungenuity runs cleanly without Equalizer APO installed and only notifies you if you turn on Software EQ, Mic DSP, or HeSuVi.
-- **Microphone DSP & Live Metering (Windows):** Master mic gain, **RNNoise** AI noise suppression, configurable High-Pass rumble filter (`60–160 Hz`), 3-band voice tone EQ, mic preamp, and scoped live peak metering (active only while the Microphone tab is open to keep idle CPU near zero).
-- **Spatial Audio Switching (Windows):** Switch between **Off**, **DTS Headphone:X**, **Windows Sonic**, and **HeSuVi** custom HRTF profiles. Audio endpoints match by hardware interface ID and endpoint GUID, so settings survive Windows display-language differences, `Headphones` vs. `Speakers` naming, and USB port changes.
-- **Profiles, System Tray & Silent Startup:** Includes `Flat`, `Competitive FPS`, `Music`, and `Voice / Calls` presets plus custom profiles, automatic re-apply on USB reconnect/wake, hot-plug detection via **Reconnect**, single-instance window focus, a system-tray pause toggle for keybinds, and optional **Launch on Startup** with **Start minimized to system tray** (`--minimized`).
+- **Cross-Platform Audio DSP (Windows & Linux):**
+  - **Windows:** Powered by **Equalizer APO**, Core Audio, and SoundVolumeView — completely optional if you only need hardware HID controls, global Mic Mute / Sidetone keybinds, or **On-Device Hardware EQ**. Ungenuity runs cleanly without Equalizer APO installed and only notifies you if you enable Software EQ, Mic DSP, or HeSuVi.
+  - **Linux:** Powered natively by **PipeWire + WirePlumber** via standalone managed `pipewire -c` filter-chain processes with live `pw-cli` parameter updates and zero-pause playback handoff — never modifies or restarts your system audio daemon.
+- **10-Band Parametric Equalizer (Windows & Linux):** Interactive frequency curve and vertical sliders (`32 Hz – 16 kHz`), automatic negative preamp headroom to prevent clipping, and persistent **EQ Bypass** across restarts and profile switches.
+- **Microphone DSP & Live Metering (Windows & Linux):** Master mic gain, **RNNoise** AI noise suppression (VST2 on Windows; bundled `librnnoise_ladspa.so` on Linux), configurable High-Pass rumble filter (`60–160 Hz`), 3-band voice tone EQ, mic preamp, and scoped live peak metering (active only while the Microphone tab is open to keep idle CPU near zero).
+- **Spatial Audio & HeSuVi (Windows & Linux):** On Windows, switch between **Off**, **DTS Headphone:X**, **Windows Sonic**, and **HeSuVi** custom HRTF profiles. On Linux, toggle between **Off** and **HeSuVi** virtual surround via PipeWire convolution (`14-channel` or stereo `.wav` HRIRs). Audio endpoints match by hardware ID so settings survive display-language differences and USB port changes.
+- **Global Custom Keybinds (Windows Only):** Background shortcuts powered by passive Win32 Raw Input (`RIDEV_INPUTSINK`) that work across apps and games without polling overhead. Bind single keys, up to two modifiers + one key (e.g., `Ctrl + Alt + D`), or universal mouse buttons (`Middle Click`, `Mouse4`, `Mouse5`) to **Toggle Mic Mute**, **Push-to-Mute Mic** (hold mode), **Toggle Sidetone**, **Toggle EQ Bypass**, **Toggle RNNoise**, and **Toggle Spatial Audio**. All shortcuts ship unbound by default and include a master/tray pause toggle plus optional synthesized PCM audio confirmation cues. *(Hidden on Linux.)*
+- **Profiles, System Tray & Silent Startup (Windows & Linux):** Includes `Flat`, `Competitive FPS`, `Music`, and `Voice / Calls` presets plus custom profiles, automatic re-apply on USB reconnect/wake, hot-plug detection via **Reconnect**, single-instance window focus, and optional **Launch on Startup** with **Start minimized to system tray** (`--minimized`).
 - **Built-In Updater:** Checks GitHub Releases automatically (toggleable, with **Skip** support). Installed Windows builds download and verify installers against `SHA256SUMS.txt` before performing a silent in-place upgrade; Linux and dev builds open the release page in your browser.
 
 ## Installation
@@ -66,11 +68,11 @@ All supported headsets include software 10-band EQ, mic DSP, spatial audio, and 
 
 Download the package for your distribution from the [Releases](../../releases) page and install it:
 
-- **Debian / Ubuntu (`.deb`):**
+- **Debian / Ubuntu / Pop!_OS (`.deb`):**
   ```bash
   sudo apt install ./ungenuity_3.0.0_amd64.deb
   ```
-- **Fedora / RHEL / openSUSE (`.rpm`):**
+- **Fedora / Bazzite / RHEL / openSUSE (`.rpm`):**
   ```bash
   sudo dnf install ./ungenuity-3.0.0-1.x86_64.rpm
   ```
@@ -81,8 +83,9 @@ Download the package for your distribution from the [Releases](../../releases) p
 
 **Linux package notes:**
 - Bundles `librnnoise_ladspa.so` (`v1.22`) under `/usr/lib/ungenuity/ladspa/` so it never conflicts with distro `noise-suppression-for-voice` packages in `/usr/lib/ladspa/`.
-- Automatically installs `/usr/lib/udev/rules.d/60-ungenuity.rules` for non-root `/dev/hidraw` access to all 5 supported HyperX headsets (unplug and replug your headset/dongle if it was already connected).
+- Automatically installs `/usr/lib/udev/rules.d/60-ungenuity.rules` for non-root `/dev/hidraw` access to all 5 supported HyperX headsets (**unplug and replug** your headset or wireless dongle once after installing if it was already connected).
 - Uses PipeWire + WirePlumber via standalone managed `pipewire -c` filter-chain processes without modifying or restarting your system daemon.
+- User profiles and settings are stored in `~/.config/Ungenuity/` and preserved across package upgrades and removals.
 - **Global Custom Keybinds** is currently **Windows-only** and hidden on Linux.
 
 <details>
@@ -117,46 +120,56 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ## Troubleshooting
 
-- **Close HyperX NGENUITY completely:** Running NGENUITY alongside Ungenuity causes USB HID packet collisions and timeouts. Exit NGENUITY from the system tray and check Task Manager → **Details** to ensure `hxn-srv-communication-hub.exe` is not still running in the background.
+- **Windows — Close HyperX NGENUITY completely:** Running NGENUITY alongside Ungenuity causes USB HID packet collisions and timeouts. Exit NGENUITY from the system tray and check Task Manager → **Details** to ensure `hxn-srv-communication-hub.exe` is not still running in the background.
+- **Linux — Headset not detected after installing:** Unplug and replug your headset or wireless dongle once so `/usr/lib/udev/rules.d/60-ungenuity.rules` grants non-root `/dev/hidraw` access (or run `sudo udevadm control --reload-rules && sudo udevadm trigger`).
+- **Linux — EQ, Mic DSP, or RNNoise inactive:** Ensure both PipeWire and WirePlumber are running in your user session (`systemctl --user status pipewire wireplumber`) and check **Settings & Setup** diagnostics (bundled RNNoise resolves automatically from `/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so`).
 - **Wireless headset stuck in `Standby` while audio plays:** After PC sleep or Windows Fast Startup, a wireless receiver's HID telemetry can occasionally stall. Unplugging and replugging the USB dongle for 5 seconds cold-resets the receiver.
 - **Headset plugged in after launching Ungenuity:** Click **Reconnect** on the **Headset & Sidetone** page to re-scan USB devices without restarting the app.
-- **Global Custom Keybinds not triggering:** All shortcuts ship unbound by default—confirm the action has a key or mouse button assigned, check that keybinds are not paused via the master or system-tray toggle, and verify your headset's microphone endpoint is detected for Mic Mute / Push-to-Mute.
-- **Software EQ, Spatial Audio, or RNNoise has no effect:** Confirm Equalizer APO is attached to your headset's Playback and Microphone devices in its Device Selector, **Audio Enhancements** are enabled in `mmsys.cpl`, and **Settings & Setup** shows no missing includes.
+- **Windows — Global Custom Keybinds not triggering:** All shortcuts ship unbound by default — confirm the action has a key or mouse button assigned, check that keybinds are not paused via the master or system-tray toggle, and verify your headset's microphone endpoint is detected for Mic Mute / Push-to-Mute.
+- **Windows — Software EQ, Spatial Audio, or RNNoise has no effect:** Confirm Equalizer APO is attached to your headset's Playback and Microphone devices in its Device Selector, **Audio Enhancements** are enabled in `mmsys.cpl`, and **Settings & Setup** shows no missing includes.
 
 ## Help Test or Request Your HyperX Model
 
 Want to report a firmware quirk or help add support for another HyperX USB/wireless headset?
 
 1. **Open a GitHub Issue:**
-   Share your exact HyperX headset model (and USB `VID:PID` from Device Manager, if known) in a GitHub Issue so we can coordinate a read-only diagnostic check or protocol verification.
+   Share your exact HyperX headset model and USB `VID:PID` (from **Device Manager** on Windows or `lsusb` on Linux) in a GitHub Issue so we can coordinate a read-only diagnostic check or protocol verification.
 2. **Capture HID Trace Logs:**
-   Enable **Settings & Setup → HID Trace Logging** (or launch with `--hid-trace`) to record timestamped `TX` / `RX` / `TIMEOUT` hex frames to `%AppData%\Ungenuity\hid-trace.log` (created immediately when enabled; off by default).
+   Enable **Settings & Setup → HID Packet Trace Logging** (or launch with `--hid-trace`) to record timestamped `TX` / `RX` / `TIMEOUT` hex frames to `%AppData%\Ungenuity\hid-trace.log` (Windows) or `~/.config/Ungenuity/hid-trace.log` (Linux) (created immediately when enabled; off by default).
 3. **Unsupported Models:**
    For headsets without public protocol docs, a short Wireshark/USBPcap capture taken while toggling settings in HyperX NGENUITY is usually enough to build and test a new driver.
 
 ## Roadmap
 
-- **Additional HyperX USB & Wireless Headsets (Community-Driven):** Adding new models depends on real hardware dumps and testers—priority targets include **Cloud II Wireless (HP `03F0` DTS revision)**, Cloud Core Wireless, Cloud Flight / Flight S, Cloud Stinger Core / Stinger 2 Wireless, and Cloud II Wired (USB DAC).
+- **Additional HyperX USB & Wireless Headsets (Community-Driven):** Adding new models depends on real hardware dumps and testers — priority targets include **Cloud II Wireless (HP `03F0` DTS revision)**, Cloud Core Wireless, Cloud Flight / Flight S, Cloud Stinger Core / Stinger 2 Wireless, and Cloud II Wired (USB DAC).
+- **Linux Global Keybinds (Future):** May be revisited once Wayland `org.freedesktop.portal.GlobalShortcuts` implementations stabilize across GNOME, KDE, and wlroots compositors.
 - **Out of Scope:** Pure 3.5 mm analog headsets without a USB DAC or wireless dongle expose no USB HID interface and cannot be controlled over HID.
 
 ## Building & Packaging from Source
 
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/) on Windows 10/11 (`x64`) or Linux (`x64`).
 
-```powershell
-git clone https://github.com/omarafifi-1/Ungenuity.git
+```bash
+git clone [https://github.com/omarafifi-1/Ungenuity.git](https://github.com/omarafifi-1/Ungenuity.git)
 cd Ungenuity
 dotnet build Ungenuity.sln
-dotnet vstest tests/Ungenuity.Tests/bin/Debug/net10.0/Ungenuity.Tests.dll
-dotnet run --project src/Ungenuity.App.Avalonia
+dotnet test tests/Ungenuity.Tests/Ungenuity.Tests.csproj
+
+# Run on Linux (net10.0)
+dotnet run --project src/Ungenuity.App.Avalonia -f net10.0
+
+# Run on Windows (net10.0-windows)
+dotnet run --project src/Ungenuity.App.Avalonia -f net10.0-windows
 ```
 
-### Automated Release Build (Windows `x64`)
+*(On Windows, you can also run Windows-specific tests with `dotnet test tests/Ungenuity.Tests.Windows/Ungenuity.Tests.Windows.csproj`.)*
 
-Versions are managed centrally in `Directory.Build.props` and kept in sync across the app, Inno Setup installer, `nfpm` Linux packaging, and release scripts:
+### Automated Release Builds
+
+Versions are managed centrally in `Directory.Build.props` and kept in sync across the app, Inno Setup installer, `nfpm` Linux packaging, and release scripts. Tagged releases (`v*`) build Windows `.exe` and Linux `.deb` / `.rpm` / `.pkg.tar.zst` packages automatically via `.github/workflows/release.yml`.
 
 ```powershell
-# Runs unit tests, single-file publish, Inno Setup installer, and SHA256SUMS.txt
+# Local Windows x64 build (unit tests, single-file publish, Inno Setup installer, SHA256SUMS.txt)
 # Requires Inno Setup 6.6+ / 7 (ISCC.exe)
 .\scripts\build-release.ps1 -Version 3.0.0
 ```
@@ -164,7 +177,7 @@ Versions are managed centrally in `Directory.Build.props` and kept in sync acros
 <details>
 <summary>Manual Publish Commands &amp; Project Layout</summary>
 
-```powershell
+```bash
 # Windows x64 (single-file self-contained Ungenuity.exe)
 dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Release -f net10.0-windows -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugSymbols=false -p:DebugType=none
 
@@ -178,9 +191,9 @@ dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Relea
 - `src/Ungenuity.Hardware.Hid` — HidSharp Feature & Interrupt transports (`HidInterruptSession`), Windows overlapped single-handle HID transport (`KingstonHidSession`), `FileHidTraceLogger`, `HeadsetDriverRegistry`, and HyperX drivers (`Cloud3Wired`, `Cloud3Wireless`, `Cloud3SWireless`, `CloudAlphaWireless`, `Cloud2WirelessKingston`).
 - `src/Ungenuity.Audio.Windows` — Atomic Equalizer APO writer (`{ENDPOINT_GUID}` scoping), NAudio MTA COM dispatcher, synthesized PCM confirmation cues, locale-independent endpoint matching, `SpatialAudioService`, and JSON profile storage.
 - `src/Ungenuity.Audio.Linux` — PipeWire / WirePlumber endpoint matching, standalone `pipewire -c` filter-chain DSP writer, live `pw-cli` updates, bundled RNNoise LADSPA resolver, HeSuVi convolution, and diagnostics.
-- `src/Ungenuity.App.Avalonia` — Primary cross-platform Avalonia 12 desktop client (`win-x64` & `linux-x64`), passive Win32 Raw Input (`RIDEV_INPUTSINK`) global keybinds (Windows), system tray, and single-instance coordinator.
+- `src/Ungenuity.App.Avalonia` — Unified cross-platform Avalonia 12 desktop client (`win-x64` & `linux-x64`), passive Win32 Raw Input (`RIDEV_INPUTSINK`) global keybinds (Windows), system tray, and single-instance coordinator.
 - `tests/Ungenuity.Tests` & `tests/Ungenuity.Tests.Windows` — Cross-platform and Windows unit, architecture-boundary, packaging, version-invariant, keybind, single-instance, and COM regression tests.
-- `installer/Ungenuity.iss`, `packaging/linux/`, & `scripts/build-release.ps1` — Inno Setup Windows installer, `nfpm` Linux packaging (`.deb` / `.rpm` / `.pkg.tar.zst`), udev rules, desktop entry, and test-gated release packager.
+- `installer/Ungenuity.iss`, `packaging/linux/`, `scripts/build-release.ps1`, & `.github/workflows/release.yml` — Inno Setup Windows installer, `nfpm` Linux packaging (`.deb` / `.rpm` / `.pkg.tar.zst`), udev rules, desktop entry, and automated CI release pipeline.
 
 </details>
 
@@ -189,7 +202,7 @@ dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj -c Relea
 Windows release builds do **not** bundle third-party binaries; optional companion tools installed via the Windows setup wizard are downloaded directly from their official maintainers. Linux packages (`.deb`, `.rpm`, `.pkg.tar.zst`) bundle the unmodified `librnnoise_ladspa.so` (`v1.22`) binary under `/usr/lib/ungenuity/ladspa/` with attribution in `/usr/share/doc/ungenuity/THIRD-PARTY-LICENSES.txt`:
 
 - **Equalizer APO** — [`GPL-2.0-or-later`](https://sourceforge.net/projects/equalizerapo/)
-- **RNNoise VST (`noise-suppression-for-voice`)** — [`GPL-3.0-only`](https://github.com/werman/noise-suppression-for-voice)
+- **RNNoise (`noise-suppression-for-voice`, VST2 & LADSPA)** — [`GPL-3.0-only`](https://github.com/werman/noise-suppression-for-voice)
 - **NirSoft SoundVolumeView** — Freeware ([nirsoft.net](https://www.nirsoft.net/utils/sound_volume_view.html))
 
 USB HID protocol constants in Ungenuity incorporate community reverse-engineering from [HyperHeadset](https://github.com/LennardKittner/HyperHeadset) (MIT), [HyperXWM](https://github.com/Icosane/HyperXWM) (MIT), [HaloBattery](https://github.com/HeyOkay/HaloBattery) (MIT), [cloud3s-web-control](https://github.com/nicolai-b/cloud3s-web-control) (MIT / Public Domain), and [HeadsetControl #486](https://github.com/Sapd/HeadsetControl/issues/486).
