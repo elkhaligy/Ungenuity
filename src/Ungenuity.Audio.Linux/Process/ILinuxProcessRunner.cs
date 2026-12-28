@@ -11,6 +11,8 @@ public interface IManagedLinuxProcess : IDisposable
 
     bool HasExited { get; }
 
+    Stream? StandardInputStream { get; }
+
     Stream? StandardOutputStream { get; }
 
     StreamReader? StandardOutputReader { get; }
@@ -32,7 +34,8 @@ public interface ILinuxProcessRunner
         string fileName,
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
-        bool redirectStandardError = false);
+        bool redirectStandardError = false,
+        bool redirectStandardInput = false);
 
     string? FindExecutable(string executableName);
 }

@@ -4,6 +4,7 @@ using Ungenuity.App.Avalonia.Services.Fallback;
 using Ungenuity.Audio.Linux.Diagnostics;
 using Ungenuity.Audio.Linux.Dsp;
 using Ungenuity.Audio.Linux.Endpoints;
+using Ungenuity.Audio.Linux.Input;
 using Ungenuity.Audio.Linux.Process;
 using Ungenuity.Audio.Linux.Spatial;
 using Ungenuity.Core.Interfaces;
@@ -188,8 +189,8 @@ public sealed class AvaloniaCompositionRootTests : IDisposable
         Assert.IsType<PipeWireSpatialAudioService>(provider.GetRequiredService<ISpatialAudioService>());
         Assert.IsType<LinuxAudioPrerequisitesChecker>(provider.GetRequiredService<IAudioPrerequisitesChecker>());
         Assert.IsType<LinuxAudioBackendToolsService>(provider.GetRequiredService<IAudioBackendToolsService>());
-        Assert.IsType<NoOpGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
-        Assert.Same(NoOpShortcutAudioCueService.Instance, provider.GetRequiredService<IShortcutAudioCueService>());
+        Assert.IsType<LinuxPortalGlobalShortcutService>(provider.GetRequiredService<IGlobalShortcutService>());
+        Assert.IsType<LinuxShortcutAudioCueService>(provider.GetRequiredService<IShortcutAudioCueService>());
         Assert.True(provider.GetRequiredService<IPlatformShellService>().SupportsLaunchOnStartup);
         Assert.NotNull(provider.GetRequiredService<MainViewModel>());
     }

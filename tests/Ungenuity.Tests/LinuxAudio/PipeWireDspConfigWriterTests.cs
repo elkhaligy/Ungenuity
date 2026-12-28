@@ -45,7 +45,13 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         };
 
         using var endpointService = new PipeWireEndpointService(runner, HeadsetAudioTarget.Cloud3Wired, enableMonitoring: false);
-        using var writer = new PipeWireDspConfigWriter(runner, endpointService, _tempDir);
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            endpointService,
+            _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
         writer.SetAudioTarget(HeadsetAudioTarget.Cloud3Wired);
         writer.SetResolvedEndpoints(
             new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
@@ -186,7 +192,12 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
             },
         };
 
-        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
         writer.SetResolvedEndpoints(
             new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
             captureEndpoint: null);
@@ -194,13 +205,14 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         EqProfile eq1 = CreateEqWithBands((32, 3.0), (1000, 0.0));
         await writer.ApplyPlaybackAsync(eq1);
         Assert.Single(runner.StartedProcesses);
-        Assert.Equal(1, pwDumpCount);
+        // 1 pre-spawn default check + 1 post-spawn virtual node poll.
+        Assert.Equal(2, pwDumpCount);
 
         // Slider crosses 0 dB -> live pw-cli update using cached node ID 91 (no extra pw-dump, no restart).
         EqProfile eq2 = CreateEqWithBands((32, -2.5), (1000, 4.0));
         await writer.ApplyPlaybackAsync(eq2);
         Assert.Single(runner.StartedProcesses);
-        Assert.Equal(1, pwDumpCount);
+        Assert.Equal(2, pwDumpCount);
 
         RecordedCommand editCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
         Assert.Equal("s", editCmd.Arguments[0]);
@@ -218,7 +230,7 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.Off);
         await writer.ApplyPlaybackAsync(eq2, SpatialMode.Off);
         Assert.Single(runner.StartedProcesses);
-        Assert.Equal(1, pwDumpCount);
+        Assert.Equal(2, pwDumpCount);
 
         List<RecordedCommand> pwCliCommands = runner.ExecutedCommands
             .Where(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal))
@@ -237,11 +249,12 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
 
         await writer.ApplyPlaybackAsync(eq2, SpatialMode.HeSuVi, wav2Path);
         Assert.Equal(2, runner.StartedProcesses.Count);
-        Assert.Equal(2, pwDumpCount);
+        // +1 pre-spawn default check + 1 post-spawn virtual node poll.
+        Assert.Equal(4, pwDumpCount);
 
         await writer.ApplyPlaybackAsync(EqProfile.CreateFlat(), SpatialMode.HeSuVi, wav2Path);
         Assert.Equal(2, runner.StartedProcesses.Count);
-        Assert.Equal(2, pwDumpCount);
+        Assert.Equal(4, pwDumpCount);
 
         RecordedCommand hesuviUpdate = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
         Assert.Equal("105", hesuviUpdate.Arguments[1]);
@@ -267,7 +280,12 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
                 : new LinuxProcessResult(0, string.Empty, string.Empty),
         };
 
-        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
         writer.SetResolvedEndpoints(
             new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
             captureEndpoint: null);
@@ -342,7 +360,12 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
             },
         };
 
-        using var writer = new PipeWireDspConfigWriter(runner, configDirectoryOverride: _tempDir);
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 2);
         writer.SetResolvedEndpoints(
             new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
             captureEndpoint: null);
@@ -470,7 +493,10 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         using var writer = new PipeWireDspConfigWriter(
             runner,
             configDirectoryOverride: _tempDir,
-            configuredRnNoisePath: fakeSo);
+            configuredRnNoisePath: fakeSo,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
         writer.SetResolvedEndpoints(
             playbackEndpoint: null,
             captureEndpoint: new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
@@ -491,7 +517,8 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         var edited = initial with { HighPassHz = 120.0, LowGainDb = 0.0, MidGainDb = 3.5, HighGainDb = -2.0, GainDb = 1.5 };
         await writer.ApplyMicDspAsync(edited);
         Assert.Single(runner.StartedProcesses);
-        Assert.Equal(1, pwDumpCount);
+        // 1 pre-spawn default check + 1 post-spawn virtual node poll.
+        Assert.Equal(2, pwDumpCount);
 
         RecordedCommand editCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
         Assert.Equal("201", editCmd.Arguments[1]);
@@ -506,7 +533,7 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         var hpfOff = edited with { HighPassEnabled = false };
         await writer.ApplyMicDspAsync(hpfOff);
         Assert.Single(runner.StartedProcesses);
-        Assert.Equal(1, pwDumpCount);
+        Assert.Equal(2, pwDumpCount);
         RecordedCommand hpfOffCmd = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
         Assert.Contains("\"mic_hpf:Freq\" 0.0", hpfOffCmd.Arguments[3]);
 
@@ -520,7 +547,7 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         // Next live edit uses new mic node ID 222 and omits rnnoise param.
         await writer.ApplyMicDspAsync(noRnNoise with { GainDb = 4.0 });
         Assert.Equal(2, runner.StartedProcesses.Count);
-        Assert.Equal(2, pwDumpCount);
+        Assert.Equal(4, pwDumpCount);
         RecordedCommand postRestartCmd = runner.ExecutedCommands.Last(c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
         Assert.Equal("222", postRestartCmd.Arguments[1]);
         Assert.DoesNotContain("rnnoise:", postRestartCmd.Arguments[3]);
@@ -557,7 +584,10 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         using var writer = new PipeWireDspConfigWriter(
             runner,
             configDirectoryOverride: _tempDir,
-            configuredRnNoisePath: fakeSo);
+            configuredRnNoisePath: fakeSo,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 2);
         writer.SetResolvedEndpoints(
             playbackEndpoint: null,
             captureEndpoint: new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
@@ -618,6 +648,370 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         writer.Dispose();
         Assert.True(runner.StartedProcesses[1].HasExited);
         Assert.True(runner.StartedProcesses[2].HasExited);
+    }
+
+    [Fact]
+    public async Task PlaybackStartup_PollsPwDumpUntilVirtualSinkAppears_ThenSetsDefaultAndCachesNodeId()
+    {
+        int pwDumpCount = 0;
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    pwDumpCount++;
+                    // Call 1: pre-spawn check (HyperX is default, virtual sink absent).
+                    // Call 2-3: post-spawn polls before virtual sink registers.
+                    // Call 4: virtual sink 97 appears.
+                    string json = pwDumpCount < 4
+                        ? CreatePwDumpWithMetadataJson(defaultSink: "hw.cloud3.sink", includeVirtualSink: false)
+                        : CreatePwDumpWithMetadataJson(defaultSink: "hw.cloud3.sink", includeVirtualSink: true, virtualSinkId: 97);
+                    return new LinuxProcessResult(0, json, string.Empty);
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 6);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 3.0)));
+
+        Assert.Equal(4, pwDumpCount);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
+            c.Arguments.SequenceEqual(["set-default", "97"]));
+
+        // Live edit uses cached node ID 97 without calling pw-dump again.
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 5.0)));
+        Assert.Equal(4, pwDumpCount);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("pw-cli", StringComparison.Ordinal) &&
+            c.Arguments[1] == "97");
+    }
+
+    [Fact]
+    public async Task PlaybackStartup_DoesNotHijackUnrelatedDefaultSink()
+    {
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)
+                ? new LinuxProcessResult(
+                    0,
+                    CreatePwDumpWithMetadataJson(defaultSink: "alsa_output.speakers", includeVirtualSink: true, virtualSinkId: 97),
+                    string.Empty)
+                : new LinuxProcessResult(0, string.Empty, string.Empty),
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
+        // Even if the cached endpoint snapshot claimed IsDefault = true, live pw-dump metadata wins.
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 3.0)));
+        Assert.Single(runner.StartedProcesses);
+        Assert.DoesNotContain(runner.ExecutedCommands, c => c.FileName.EndsWith("wpctl", StringComparison.Ordinal));
+
+        writer.Dispose();
+        Assert.True(runner.StartedProcesses[0].HasExited);
+        Assert.DoesNotContain(runner.ExecutedCommands, c => c.FileName.EndsWith("wpctl", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PlaybackStartup_SwitchesDefaultWhenVirtualSinkWasAlreadyDefault()
+    {
+        int virtualSinkId = 91;
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)
+                ? new LinuxProcessResult(
+                    0,
+                    CreatePwDumpWithMetadataJson(
+                        defaultSink: PipeWireDspConfigWriter.PlaybackVirtualSinkNodeName,
+                        includeVirtualSink: true,
+                        virtualSinkId: virtualSinkId),
+                    string.Empty)
+                : new LinuxProcessResult(0, string.Empty, string.Empty),
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: false),
+            captureEndpoint: null);
+
+        string wavPath = Path.Combine(_tempDir, "hesuvi-restart.wav");
+        WriteMinimalWav(wavPath, channels: 2);
+
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 2.0)));
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
+            c.Arguments.SequenceEqual(["set-default", "91"]));
+
+        virtualSinkId = 109;
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 2.0)), SpatialMode.HeSuVi, wavPath);
+        Assert.Equal(2, runner.StartedProcesses.Count);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
+            c.Arguments.SequenceEqual(["set-default", "109"]));
+    }
+
+    [Fact]
+    public async Task MicStartup_PollsPwDumpAndSetsDefaultOnlyWhenHyperXOrVirtualIsDefault()
+    {
+        int pwDumpCount = 0;
+        string defaultSource = "hw.cloud3.mic";
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    pwDumpCount++;
+                    bool includeVirtual = !string.Equals(defaultSource, "hw.cloud3.mic", StringComparison.Ordinal) || pwDumpCount >= 3;
+                    return new LinuxProcessResult(
+                        0,
+                        CreatePwDumpWithMetadataJson(
+                            defaultSource: defaultSource,
+                            includeVirtualSource: includeVirtual,
+                            virtualSourceId: 205),
+                        string.Empty);
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 5);
+        writer.SetResolvedEndpoints(
+            playbackEndpoint: null,
+            captureEndpoint: new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
+
+        var micBoost = MicDspSettings.Default with { GainDb = 2.5 };
+        await writer.ApplyMicDspAsync(micBoost);
+
+        Assert.Equal(3, pwDumpCount);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("wpctl", StringComparison.Ordinal) &&
+            c.Arguments.SequenceEqual(["set-default", "205"]));
+
+        // Live edit uses cached mic node ID 205 without extra pw-dump.
+        await writer.ApplyMicDspAsync(micBoost with { GainDb = 4.0 });
+        Assert.Equal(3, pwDumpCount);
+        Assert.Contains(runner.ExecutedCommands, c =>
+            c.FileName.EndsWith("pw-cli", StringComparison.Ordinal) &&
+            c.Arguments[1] == "205");
+
+        // Unrelated webcam mic default must NOT be hijacked.
+        var unrelatedRunner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)
+                ? new LinuxProcessResult(
+                    0,
+                    CreatePwDumpWithMetadataJson(defaultSource: "alsa_input.webcam", includeVirtualSource: true, virtualSourceId: 210),
+                    string.Empty)
+                : new LinuxProcessResult(0, string.Empty, string.Empty),
+        };
+
+        using var unrelatedWriter = new PipeWireDspConfigWriter(
+            unrelatedRunner,
+            configDirectoryOverride: Path.Combine(_tempDir, "unrelated"),
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
+        unrelatedWriter.SetResolvedEndpoints(
+            playbackEndpoint: null,
+            captureEndpoint: new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
+
+        await unrelatedWriter.ApplyMicDspAsync(micBoost);
+        Assert.Single(unrelatedRunner.StartedProcesses);
+        Assert.DoesNotContain(unrelatedRunner.ExecutedCommands, c => c.FileName.EndsWith("wpctl", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Teardown_RestoresHardwareDefaultStrictlyBeforeTerminatingPipeWire_OnDisableAndDispose()
+    {
+        var timeline = new List<string>();
+        string defaultSink = "hw.cloud3.sink";
+        string defaultSource = "hw.cloud3.mic";
+
+        var runner = new FakeLinuxProcessRunner
+        {
+            ManagedProcessFactory = (exe, args) =>
+            {
+                string label = args.Any(a => a.Contains("playback", StringComparison.Ordinal)) ? "playback" : "mic";
+                var proc = new FakeManagedLinuxProcess(exe, args)
+                {
+                    OnTerminate = _ =>
+                    {
+                        lock (timeline)
+                        {
+                            timeline.Add($"terminate:{label}");
+                        }
+                    },
+                };
+                return proc;
+            },
+            CommandHandler = (exe, args) =>
+            {
+                if (exe.EndsWith("pw-dump", StringComparison.Ordinal))
+                {
+                    return new LinuxProcessResult(
+                        0,
+                        CreatePwDumpWithMetadataJson(
+                            defaultSink: defaultSink,
+                            defaultSource: defaultSource,
+                            includeVirtualSink: true,
+                            virtualSinkId: 91,
+                            includeVirtualSource: true,
+                            virtualSourceId: 201),
+                        string.Empty);
+                }
+
+                if (exe.EndsWith("wpctl", StringComparison.Ordinal) && args.Count == 2 && args[0] == "set-default")
+                {
+                    lock (timeline)
+                    {
+                        timeline.Add($"set-default:{args[1]}");
+                    }
+
+                    if (args[1] == "91") defaultSink = PipeWireDspConfigWriter.PlaybackVirtualSinkNodeName;
+                    if (args[1] == "51") defaultSink = "hw.cloud3.sink";
+                    if (args[1] == "201") defaultSource = PipeWireDspConfigWriter.MicVirtualSourceNodeName;
+                    if (args[1] == "61") defaultSource = "hw.cloud3.mic";
+                }
+
+                return new LinuxProcessResult(0, string.Empty, string.Empty);
+            },
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            new AudioEndpointInfo("hw.cloud3.mic", "HyperX Cloud III Mic", IsDefault: true));
+
+        // Activate both playback & mic, then disable mic DSP -> hardware mic (61) restored BEFORE mic process terminates.
+        await writer.ApplyPlaybackAsync(CreateEqWithBands((1000, 3.0)));
+        await writer.ApplyMicDspAsync(MicDspSettings.Default with { GainDb = 2.0 });
+        timeline.Clear();
+
+        await writer.ApplyMicDspAsync(MicDspSettings.Default);
+        Assert.Equal(["set-default:61", "terminate:mic"], timeline);
+
+        // Re-enable mic DSP and Dispose() -> BOTH hardware sink (51) and mic (61) restored BEFORE their processes terminate.
+        await writer.ApplyMicDspAsync(MicDspSettings.Default with { GainDb = 2.0 });
+        timeline.Clear();
+
+        writer.Dispose();
+        int idxRestoreSink = timeline.IndexOf("set-default:51");
+        int idxRestoreMic = timeline.IndexOf("set-default:61");
+        int idxTerminatePlayback = timeline.IndexOf("terminate:playback");
+        int idxTerminateMic = timeline.IndexOf("terminate:mic");
+
+        Assert.True(idxRestoreSink >= 0 && idxTerminatePlayback > idxRestoreSink);
+        Assert.True(idxRestoreMic >= 0 && idxTerminateMic > idxRestoreMic);
+    }
+
+    private static string CreatePwDumpWithMetadataJson(
+        string? defaultSink = null,
+        string? defaultSource = null,
+        bool includeVirtualSink = false,
+        int virtualSinkId = 91,
+        bool includeVirtualSource = false,
+        int virtualSourceId = 201)
+    {
+        var metadataEntries = new List<string>();
+        if (!string.IsNullOrWhiteSpace(defaultSink))
+        {
+            metadataEntries.Add(
+                $"{{ \"key\": \"default.audio.sink\", \"value\": {{ \"name\": \"{defaultSink}\" }} }}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(defaultSource))
+        {
+            metadataEntries.Add(
+                $"{{ \"key\": \"default.audio.source\", \"value\": {{ \"name\": \"{defaultSource}\" }} }}");
+        }
+
+        var items = new List<string>
+        {
+            $$"""
+            {
+              "id": 31,
+              "type": "PipeWire:Interface:Metadata",
+              "props": { "metadata.name": "default" },
+              "metadata": [ {{string.Join(", ", metadataEntries)}} ]
+            }
+            """,
+            """
+            {
+              "id": 51,
+              "type": "PipeWire:Interface:Node",
+              "info": { "props": { "media.class": "Audio/Sink", "node.name": "hw.cloud3.sink" } }
+            }
+            """,
+            """
+            {
+              "id": 61,
+              "type": "PipeWire:Interface:Node",
+              "info": { "props": { "media.class": "Audio/Source", "node.name": "hw.cloud3.mic" } }
+            }
+            """,
+        };
+
+        if (includeVirtualSink)
+        {
+            items.Add($$"""
+            {
+              "id": {{virtualSinkId}},
+              "type": "PipeWire:Interface:Node",
+              "info": { "props": { "media.class": "Audio/Sink", "node.name": "ungenuity.playback.eq" } }
+            }
+            """);
+        }
+
+        if (includeVirtualSource)
+        {
+            items.Add($$"""
+            {
+              "id": {{virtualSourceId}},
+              "type": "PipeWire:Interface:Node",
+              "info": { "props": { "media.class": "Audio/Source", "node.name": "ungenuity.mic.dsp" } }
+            }
+            """);
+        }
+
+        return "[" + string.Join(",\n", items) + "]";
     }
 
     private static string CreatePwDumpJson(int hardwareSinkId, int virtualSinkId) => $$"""

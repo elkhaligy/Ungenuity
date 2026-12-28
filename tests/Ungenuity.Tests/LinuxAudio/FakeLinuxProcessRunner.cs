@@ -4,6 +4,7 @@ namespace Ungenuity.Tests.LinuxAudio;
 
 internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
 {
+    private readonly MemoryStream? _stdinStream;
     private readonly MemoryStream? _stdoutStream;
     private readonly StreamReader? _stdoutReader;
     private readonly TaskCompletionSource _exitTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -11,10 +12,17 @@ internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
     public FakeManagedLinuxProcess(
         string fileName,
         IReadOnlyList<string> arguments,
-        Stream? customStdoutStream = null)
+        Stream? customStdoutStream = null,
+        bool redirectStandardInput = false)
     {
         FileName = fileName;
         Arguments = [.. arguments];
+
+        if (redirectStandardInput)
+        {
+            _stdinStream = new MemoryStream();
+            StandardInputStream = _stdinStream;
+        }
 
         if (customStdoutStream is not null)
         {
@@ -42,6 +50,12 @@ internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
 
     public int DisposeCallCount { get; private set; }
 
+    public Action<FakeManagedLinuxProcess>? OnTerminate { get; set; }
+
+    public Stream? StandardInputStream { get; }
+
+    public byte[] WrittenStandardInputBytes => _stdinStream?.ToArray() ?? [];
+
     public Stream? StandardOutputStream { get; }
 
     public StreamReader? StandardOutputReader { get; }
@@ -52,6 +66,7 @@ internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
     public void Terminate(TimeSpan? gracefulTimeout = null)
     {
         TerminateCallCount++;
+        OnTerminate?.Invoke(this);
         HasExited = true;
         _exitTcs.TrySetResult();
     }
@@ -64,6 +79,7 @@ internal sealed class FakeManagedLinuxProcess : IManagedLinuxProcess
             Terminate();
         }
 
+        _stdinStream?.Dispose();
         _stdoutReader?.Dispose();
         _stdoutStream?.Dispose();
     }
@@ -107,11 +123,12 @@ internal sealed class FakeLinuxProcessRunner : ILinuxProcessRunner
         string fileName,
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
-        bool redirectStandardError = false)
+        bool redirectStandardError = false,
+        bool redirectStandardInput = false)
     {
         FakeManagedLinuxProcess process = ManagedProcessFactory is not null
             ? ManagedProcessFactory(fileName, arguments)
-            : new FakeManagedLinuxProcess(fileName, arguments);
+            : new FakeManagedLinuxProcess(fileName, arguments, redirectStandardInput: redirectStandardInput);
 
         lock (StartedProcesses)
         {

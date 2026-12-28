@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Ungenuity.Audio.Linux.Endpoints;
@@ -21,6 +22,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     public const string MicVirtualSourceNodeName = "ungenuity.mic.dsp";
     public const string MicVirtualCaptureNodeName = "ungenuity.mic.dsp.in";
     public const double DefaultVadThresholdPercent = 50.0;
+    public static readonly TimeSpan DefaultVirtualNodePollInterval = TimeSpan.FromMilliseconds(100);
+    public static readonly TimeSpan DefaultVirtualNodePollTimeout = TimeSpan.FromMilliseconds(2000);
+    public static readonly TimeSpan DefaultTeardownHandoffDelay = TimeSpan.FromMilliseconds(175);
 
     private const double ZeroEpsilon = 1e-9;
 
@@ -52,11 +56,17 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private readonly string? _configuredRnNoisePath;
     private readonly Func<string, bool> _fileExists;
     private readonly Func<string, int?> _wavChannelCountReader;
+    private readonly TimeSpan _virtualNodePollInterval;
+    private readonly TimeSpan _virtualNodePollTimeout;
+    private readonly TimeSpan _teardownHandoffDelay;
+    private readonly int _maxVirtualNodePollAttempts;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private HeadsetAudioTarget _audioTarget = HeadsetAudioTarget.Cloud3Wired;
     private string? _resolvedPlaybackNodeName;
+    private bool _resolvedPlaybackEndpointIsDefault;
     private string? _resolvedCaptureNodeName;
+    private bool _resolvedCaptureEndpointIsDefault;
 
     private IManagedLinuxProcess? _playbackProcess;
     private string? _lastPlaybackConfigContent;
@@ -69,6 +79,8 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
     private string? _lastMicConfigContent;
     private MicTopologyKey? _activeMicTopology;
     private int? _cachedMicNodeId;
+    private bool _switchedDefaultToVirtualSource;
+    private string? _previousHardwareSourceNodeName;
 
     private bool _hasAppliedPlayback;
     private EqProfile _lastEqProfile = EqProfile.CreateFlat();
@@ -82,7 +94,11 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         string? configDirectoryOverride = null,
         string? configuredRnNoisePath = null,
         Func<string, bool>? fileExists = null,
-        Func<string, int?>? wavChannelCountReader = null)
+        Func<string, int?>? wavChannelCountReader = null,
+        TimeSpan? virtualNodePollInterval = null,
+        TimeSpan? virtualNodePollTimeout = null,
+        TimeSpan? teardownHandoffDelay = null,
+        int? virtualNodePollMaxAttempts = null)
     {
         _processRunner = processRunner ?? new LinuxProcessRunner();
         _endpointService = endpointService;
@@ -96,6 +112,24 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             : configuredRnNoisePath.Trim();
         _fileExists = fileExists ?? File.Exists;
         _wavChannelCountReader = wavChannelCountReader ?? WavHeaderInspector.TryReadChannelCount;
+
+        _virtualNodePollInterval = SanitizeNonNegative(virtualNodePollInterval ?? DefaultVirtualNodePollInterval);
+        _virtualNodePollTimeout = SanitizeNonNegative(virtualNodePollTimeout ?? DefaultVirtualNodePollTimeout);
+        _teardownHandoffDelay = SanitizeNonNegative(teardownHandoffDelay ?? DefaultTeardownHandoffDelay);
+        if (virtualNodePollMaxAttempts.HasValue)
+        {
+            _maxVirtualNodePollAttempts = Math.Max(1, virtualNodePollMaxAttempts.Value);
+        }
+        else if (_virtualNodePollInterval > TimeSpan.Zero)
+        {
+            _maxVirtualNodePollAttempts = Math.Max(
+                1,
+                (int)Math.Ceiling(_virtualNodePollTimeout.TotalMilliseconds / _virtualNodePollInterval.TotalMilliseconds) + 1);
+        }
+        else
+        {
+            _maxVirtualNodePollAttempts = _virtualNodePollTimeout <= TimeSpan.Zero ? 1 : 20;
+        }
     }
 
     public string ConfigDirectory { get; }
@@ -132,7 +166,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         {
             _audioTarget = audioTarget;
             _resolvedPlaybackNodeName = null;
+            _resolvedPlaybackEndpointIsDefault = false;
             _resolvedCaptureNodeName = null;
+            _resolvedCaptureEndpointIsDefault = false;
         }
         finally
         {
@@ -146,7 +182,9 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         try
         {
             _resolvedPlaybackNodeName = NormalizeNodeName(playbackEndpoint?.Id);
+            _resolvedPlaybackEndpointIsDefault = playbackEndpoint?.IsDefault ?? false;
             _resolvedCaptureNodeName = NormalizeNodeName(captureEndpoint?.Id);
+            _resolvedCaptureEndpointIsDefault = captureEndpoint?.IsDefault ?? false;
         }
         finally
         {
@@ -512,14 +550,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _writeLock.Wait();
         try
         {
-            StopPlaybackProcessAndRestoreDefaultLocked();
-            StopManagedProcess(ref _micProcess);
-            _lastPlaybackConfigContent = null;
-            _activePlaybackTopology = null;
-            _cachedPlaybackNodeId = null;
-            _lastMicConfigContent = null;
-            _activeMicTopology = null;
-            _cachedMicNodeId = null;
+            RestoreDefaultsAndStopAllProcessesLocked();
         }
         finally
         {
@@ -607,6 +638,14 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             _cachedPlaybackNodeId = null;
         }
 
+        bool shouldSwitchDefault = await ShouldSwitchDefaultToVirtualAsync(
+            _resolvedPlaybackNodeName,
+            PlaybackVirtualSinkNodeName,
+            isCapture: false,
+            _resolvedPlaybackEndpointIsDefault,
+            _switchedDefaultToVirtualSink,
+            cancellationToken).ConfigureAwait(false);
+
         StopManagedProcess(ref _playbackProcess);
         _cachedPlaybackNodeId = null;
         _activePlaybackTopology = null;
@@ -616,23 +655,28 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _lastPlaybackConfigContent = content;
         _activePlaybackTopology = resolvedTopology;
 
-        if (!string.IsNullOrWhiteSpace(_resolvedPlaybackNodeName))
+        if (shouldSwitchDefault)
         {
             _previousHardwareSinkNodeName = _resolvedPlaybackNodeName;
-            (bool switched, int? virtualNodeId) = await TrySetDefaultSinkByNodeNameAsync(
+            int? virtualNodeId = await WaitForVirtualNodeIdViaPwDumpAsync(
                 PlaybackVirtualSinkNodeName,
-                bypassEndpointCache: true,
+                _playbackProcess,
                 cancellationToken).ConfigureAwait(false);
 
             if (virtualNodeId.HasValue)
             {
                 _cachedPlaybackNodeId = virtualNodeId;
+                _switchedDefaultToVirtualSink = await TryWpctlSetDefaultAsync(virtualNodeId.Value, cancellationToken)
+                    .ConfigureAwait(false);
             }
-
-            if (switched)
+            else
             {
-                _switchedDefaultToVirtualSink = true;
+                _switchedDefaultToVirtualSink = false;
             }
+        }
+        else
+        {
+            _switchedDefaultToVirtualSink = false;
         }
     }
 
@@ -651,7 +695,7 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             _lastMicConfigContent = null;
             _activeMicTopology = null;
             _cachedMicNodeId = null;
-            StopManagedProcess(ref _micProcess);
+            await StopMicProcessAndRestoreDefaultAsyncLocked(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -693,6 +737,14 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
             _cachedMicNodeId = null;
         }
 
+        bool shouldSwitchDefault = await ShouldSwitchDefaultToVirtualAsync(
+            _resolvedCaptureNodeName,
+            MicVirtualSourceNodeName,
+            isCapture: true,
+            _resolvedCaptureEndpointIsDefault,
+            _switchedDefaultToVirtualSource,
+            cancellationToken).ConfigureAwait(false);
+
         StopManagedProcess(ref _micProcess);
         _cachedMicNodeId = null;
         _activeMicTopology = null;
@@ -701,6 +753,30 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         _micProcess = StartPipeWireFilterChain(pipewireExe, MicConfigPath);
         _lastMicConfigContent = content;
         _activeMicTopology = resolvedTopology;
+
+        if (shouldSwitchDefault)
+        {
+            _previousHardwareSourceNodeName = _resolvedCaptureNodeName;
+            int? virtualNodeId = await WaitForVirtualNodeIdViaPwDumpAsync(
+                MicVirtualSourceNodeName,
+                _micProcess,
+                cancellationToken).ConfigureAwait(false);
+
+            if (virtualNodeId.HasValue)
+            {
+                _cachedMicNodeId = virtualNodeId;
+                _switchedDefaultToVirtualSource = await TryWpctlSetDefaultAsync(virtualNodeId.Value, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                _switchedDefaultToVirtualSource = false;
+            }
+        }
+        else
+        {
+            _switchedDefaultToVirtualSource = false;
+        }
     }
 
     private IManagedLinuxProcess StartPipeWireFilterChain(string pipewireExe, string configPath)
@@ -717,66 +793,269 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
 
     private async Task StopPlaybackProcessAndRestoreDefaultAsyncLocked(CancellationToken cancellationToken)
     {
-        StopManagedProcess(ref _playbackProcess);
-        _activePlaybackTopology = null;
-        _cachedPlaybackNodeId = null;
-
-        if (_switchedDefaultToVirtualSink && !string.IsNullOrWhiteSpace(_previousHardwareSinkNodeName))
+        try
         {
-            await TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, bypassEndpointCache: false, cancellationToken)
-                .ConfigureAwait(false);
-        }
+            bool processRunning = IsProcessRunning(_playbackProcess);
+            if (processRunning || _switchedDefaultToVirtualSink)
+            {
+                bool restored = await TryRestoreHardwareDefaultBeforeStopAsync(
+                    isCapture: false,
+                    PlaybackVirtualSinkNodeName,
+                    _previousHardwareSinkNodeName,
+                    _resolvedPlaybackNodeName,
+                    _switchedDefaultToVirtualSink,
+                    cancellationToken).ConfigureAwait(false);
 
-        _switchedDefaultToVirtualSink = false;
+                if (restored && processRunning && _teardownHandoffDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(_teardownHandoffDelay, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            StopManagedProcess(ref _playbackProcess);
+            _activePlaybackTopology = null;
+            _cachedPlaybackNodeId = null;
+            _switchedDefaultToVirtualSink = false;
+            _previousHardwareSinkNodeName = null;
+        }
     }
 
-    private void StopPlaybackProcessAndRestoreDefaultLocked()
+    private async Task StopMicProcessAndRestoreDefaultAsyncLocked(CancellationToken cancellationToken)
     {
-        StopManagedProcess(ref _playbackProcess);
-        _activePlaybackTopology = null;
-        _cachedPlaybackNodeId = null;
+        try
+        {
+            bool processRunning = IsProcessRunning(_micProcess);
+            if (processRunning || _switchedDefaultToVirtualSource)
+            {
+                bool restored = await TryRestoreHardwareDefaultBeforeStopAsync(
+                    isCapture: true,
+                    MicVirtualSourceNodeName,
+                    _previousHardwareSourceNodeName,
+                    _resolvedCaptureNodeName,
+                    _switchedDefaultToVirtualSource,
+                    cancellationToken).ConfigureAwait(false);
 
-        if (_switchedDefaultToVirtualSink && !string.IsNullOrWhiteSpace(_previousHardwareSinkNodeName))
+                if (restored && processRunning && _teardownHandoffDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(_teardownHandoffDelay, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            StopManagedProcess(ref _micProcess);
+            _activeMicTopology = null;
+            _cachedMicNodeId = null;
+            _switchedDefaultToVirtualSource = false;
+            _previousHardwareSourceNodeName = null;
+        }
+    }
+
+    private void RestoreDefaultsAndStopAllProcessesLocked()
+    {
+        bool playbackRunning = IsProcessRunning(_playbackProcess);
+        bool micRunning = IsProcessRunning(_micProcess);
+        bool restoredAny = false;
+
+        try
+        {
+            if (playbackRunning || _switchedDefaultToVirtualSink)
+            {
+                try
+                {
+                    Task<bool> restorePlayback = Task.Run(() => TryRestoreHardwareDefaultBeforeStopAsync(
+                        isCapture: false,
+                        PlaybackVirtualSinkNodeName,
+                        _previousHardwareSinkNodeName,
+                        _resolvedPlaybackNodeName,
+                        _switchedDefaultToVirtualSink,
+                        CancellationToken.None));
+                    if (restorePlayback.Wait(TimeSpan.FromSeconds(2)) && restorePlayback.Result)
+                    {
+                        restoredAny = true;
+                    }
+                }
+                catch
+                {
+                    // Best-effort default sink restore during shutdown.
+                }
+            }
+
+            if (micRunning || _switchedDefaultToVirtualSource)
+            {
+                try
+                {
+                    Task<bool> restoreMic = Task.Run(() => TryRestoreHardwareDefaultBeforeStopAsync(
+                        isCapture: true,
+                        MicVirtualSourceNodeName,
+                        _previousHardwareSourceNodeName,
+                        _resolvedCaptureNodeName,
+                        _switchedDefaultToVirtualSource,
+                        CancellationToken.None));
+                    if (restoreMic.Wait(TimeSpan.FromSeconds(2)) && restoreMic.Result)
+                    {
+                        restoredAny = true;
+                    }
+                }
+                catch
+                {
+                    // Best-effort default source restore during shutdown.
+                }
+            }
+
+            if (restoredAny && (playbackRunning || micRunning) && _teardownHandoffDelay > TimeSpan.Zero)
+            {
+                Thread.Sleep(_teardownHandoffDelay);
+            }
+        }
+        finally
+        {
+            StopManagedProcess(ref _playbackProcess);
+            StopManagedProcess(ref _micProcess);
+            _lastPlaybackConfigContent = null;
+            _activePlaybackTopology = null;
+            _cachedPlaybackNodeId = null;
+            _switchedDefaultToVirtualSink = false;
+            _previousHardwareSinkNodeName = null;
+            _lastMicConfigContent = null;
+            _activeMicTopology = null;
+            _cachedMicNodeId = null;
+            _switchedDefaultToVirtualSource = false;
+            _previousHardwareSourceNodeName = null;
+        }
+    }
+
+    private async Task<bool> ShouldSwitchDefaultToVirtualAsync(
+        string? hardwareNodeName,
+        string virtualNodeName,
+        bool isCapture,
+        bool resolvedEndpointWasDefault,
+        bool alreadySwitchedToVirtual,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(hardwareNodeName))
+        {
+            return false;
+        }
+
+        PipeWireGraphSnapshot? snapshot = await TryQueryGraphViaPwDumpAsync(cancellationToken).ConfigureAwait(false);
+        string? currentDefault = isCapture ? snapshot?.DefaultSourceName : snapshot?.DefaultSinkName;
+        if (!string.IsNullOrWhiteSpace(currentDefault))
+        {
+            return string.Equals(currentDefault, hardwareNodeName, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(currentDefault, virtualNodeName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return resolvedEndpointWasDefault || alreadySwitchedToVirtual;
+    }
+
+    private async Task<bool> TryRestoreHardwareDefaultBeforeStopAsync(
+        bool isCapture,
+        string virtualNodeName,
+        string? previousHardwareNodeName,
+        string? resolvedHardwareNodeName,
+        bool switchedFlag,
+        CancellationToken cancellationToken)
+    {
+        string? restoreTarget = previousHardwareNodeName ?? resolvedHardwareNodeName;
+        if (string.IsNullOrWhiteSpace(restoreTarget))
+        {
+            return false;
+        }
+
+        PipeWireGraphSnapshot? snapshot = await TryQueryGraphViaPwDumpAsync(cancellationToken).ConfigureAwait(false);
+        string? currentDefault = isCapture ? snapshot?.DefaultSourceName : snapshot?.DefaultSinkName;
+
+        bool shouldRestore = !string.IsNullOrWhiteSpace(currentDefault)
+            ? string.Equals(currentDefault, virtualNodeName, StringComparison.OrdinalIgnoreCase)
+            : switchedFlag;
+
+        if (!shouldRestore)
+        {
+            return false;
+        }
+
+        int? nodeId = snapshot?.Nodes.FirstOrDefault(
+            n => string.Equals(n.Name, restoreTarget, StringComparison.OrdinalIgnoreCase))?.Id;
+
+        if (!nodeId.HasValue && _endpointService is not null)
         {
             try
             {
-                Task.Run(() => TrySetDefaultSinkByNodeNameAsync(_previousHardwareSinkNodeName, bypassEndpointCache: false, CancellationToken.None))
-                    .Wait(TimeSpan.FromSeconds(1));
+                nodeId = await _endpointService.TryResolveNodeIdAsync(restoreTarget, cancellationToken).ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // Best-effort default sink restore during shutdown.
+                throw;
+            }
+            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException or AudioBackendException or OperationCanceledException)
+            {
+                nodeId = null;
             }
         }
 
-        _switchedDefaultToVirtualSink = false;
+        if (!nodeId.HasValue)
+        {
+            return false;
+        }
+
+        return await TryWpctlSetDefaultAsync(nodeId.Value, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<(bool Switched, int? NodeId)> TrySetDefaultSinkByNodeNameAsync(
+    private async Task<int?> WaitForVirtualNodeIdViaPwDumpAsync(
         string nodeName,
-        bool bypassEndpointCache,
+        IManagedLinuxProcess? process,
         CancellationToken cancellationToken)
     {
-        int? nodeId = null;
-        try
-        {
-            nodeId = !bypassEndpointCache && _endpointService is not null
-                ? await _endpointService.TryResolveNodeIdAsync(nodeName, cancellationToken).ConfigureAwait(false)
-                : await ResolveNodeIdViaPwDumpAsync(nodeName, cancellationToken).ConfigureAwait(false);
+        var stopwatch = Stopwatch.StartNew();
+        int attempt = 0;
 
-            if (!nodeId.HasValue)
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            PipeWireGraphSnapshot? snapshot = await TryQueryGraphViaPwDumpAsync(cancellationToken).ConfigureAwait(false);
+            PipeWireNodeInfo? node = snapshot?.Nodes.FirstOrDefault(
+                n => string.Equals(n.Name, nodeName, StringComparison.OrdinalIgnoreCase));
+            if (node is not null)
             {
-                return (false, null);
+                return node.Id;
             }
 
+            attempt++;
+            if ((process is not null && process.HasExited) ||
+                attempt >= _maxVirtualNodePollAttempts ||
+                stopwatch.Elapsed >= _virtualNodePollTimeout)
+            {
+                return null;
+            }
+
+            if (_virtualNodePollInterval > TimeSpan.Zero)
+            {
+                TimeSpan remaining = _virtualNodePollTimeout - stopwatch.Elapsed;
+                TimeSpan delay = remaining < _virtualNodePollInterval ? remaining : _virtualNodePollInterval;
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+    }
+
+    private async Task<bool> TryWpctlSetDefaultAsync(int nodeId, CancellationToken cancellationToken)
+    {
+        try
+        {
             string wpctlExe = _processRunner.FindExecutable(WpctlExecutable) ?? WpctlExecutable;
             LinuxProcessResult result = await _processRunner.RunAsync(
                 wpctlExe,
-                ["set-default", nodeId.Value.ToString(CultureInfo.InvariantCulture)],
+                ["set-default", nodeId.ToString(CultureInfo.InvariantCulture)],
                 timeout: TimeSpan.FromSeconds(2),
                 cancellationToken).ConfigureAwait(false);
 
-            return (result.ExitCode == 0, nodeId);
+            return result.ExitCode == 0;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -784,15 +1063,28 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         }
         catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException or AudioBackendException or OperationCanceledException)
         {
-            return (false, nodeId);
+            return false;
         }
     }
 
-    private async Task<int?> TryResolveVirtualNodeIdViaPwDumpAsync(string nodeName, CancellationToken cancellationToken)
+    private async Task<PipeWireGraphSnapshot?> TryQueryGraphViaPwDumpAsync(CancellationToken cancellationToken)
     {
         try
         {
-            return await ResolveNodeIdViaPwDumpAsync(nodeName, cancellationToken).ConfigureAwait(false);
+            string pwDumpExe = _processRunner.FindExecutable(PipeWireEndpointService.PwDumpExecutable)
+                ?? PipeWireEndpointService.PwDumpExecutable;
+            LinuxProcessResult result = await _processRunner.RunAsync(
+                pwDumpExe,
+                [],
+                timeout: TimeSpan.FromSeconds(2),
+                cancellationToken).ConfigureAwait(false);
+
+            if (result.ExitCode != 0)
+            {
+                return null;
+            }
+
+            return PipeWireDumpParser.Parse(result.StandardOutput);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -802,6 +1094,13 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         {
             return null;
         }
+    }
+
+    private async Task<int?> TryResolveVirtualNodeIdViaPwDumpAsync(string nodeName, CancellationToken cancellationToken)
+    {
+        PipeWireGraphSnapshot? snapshot = await TryQueryGraphViaPwDumpAsync(cancellationToken).ConfigureAwait(false);
+        return snapshot?.Nodes.FirstOrDefault(
+            n => string.Equals(n.Name, nodeName, StringComparison.OrdinalIgnoreCase))?.Id;
     }
 
     private async Task<bool> TryPushLivePropsAsync(
@@ -835,26 +1134,8 @@ public sealed class PipeWireDspConfigWriter : IDspConfigWriter, IDisposable
         }
     }
 
-    private async Task<int?> ResolveNodeIdViaPwDumpAsync(string nodeName, CancellationToken cancellationToken)
-    {
-        string pwDumpExe = _processRunner.FindExecutable(PipeWireEndpointService.PwDumpExecutable)
-            ?? PipeWireEndpointService.PwDumpExecutable;
-        LinuxProcessResult result = await _processRunner.RunAsync(
-            pwDumpExe,
-            [],
-            timeout: TimeSpan.FromSeconds(2),
-            cancellationToken).ConfigureAwait(false);
-
-        if (result.ExitCode != 0)
-        {
-            return null;
-        }
-
-        PipeWireGraphSnapshot snapshot = PipeWireDumpParser.Parse(result.StandardOutput);
-        PipeWireNodeInfo? node = snapshot.Nodes.FirstOrDefault(
-            n => string.Equals(n.Name, nodeName, StringComparison.OrdinalIgnoreCase));
-        return node?.Id;
-    }
+    private static TimeSpan SanitizeNonNegative(TimeSpan value) =>
+        value < TimeSpan.Zero ? TimeSpan.Zero : value;
 
     private static bool IsProcessRunning(IManagedLinuxProcess? process) =>
         process is not null && !process.HasExited;

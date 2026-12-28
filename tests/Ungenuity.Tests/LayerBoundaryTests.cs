@@ -58,6 +58,8 @@ public sealed class LayerBoundaryTests
         {
             bool isAllowed =
                 string.Equals(name, "Ungenuity.Core", StringComparison.Ordinal) ||
+                // Pure managed D-Bus protocol transport (zero native .so dependencies) for XDG Desktop Portal GlobalShortcuts.
+                string.Equals(name, "Tmds.DBus.Protocol", StringComparison.Ordinal) ||
                 string.Equals(name, "System.Runtime", StringComparison.Ordinal) ||
                 name.StartsWith("System.", StringComparison.Ordinal) ||
                 // Win32Exception (thrown by Process.Start for ENOENT on Linux) lives in Microsoft.Win32.Primitives.

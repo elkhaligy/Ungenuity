@@ -8,7 +8,19 @@ public interface IGlobalShortcutService
 
     bool IsEnabled { get; }
 
+    string? UnavailableReason => null;
+
+    string? UnavailableBadgeText => null;
+
+    string? PlatformNote => null;
+
     event EventHandler<ShortcutTriggeredEventArgs>? ShortcutTriggered;
+
+    event EventHandler? AvailabilityChanged
+    {
+        add { }
+        remove { }
+    }
 
     void UpdateConfiguration(bool enabled, IReadOnlyList<ShortcutBinding> bindings);
 

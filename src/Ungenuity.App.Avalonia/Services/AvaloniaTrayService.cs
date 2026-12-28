@@ -19,9 +19,11 @@ public sealed class AvaloniaTrayService : IDisposable
     private readonly Func<Window?> _mainWindowProvider;
     private readonly IPlatformShellService _platformShell;
     private readonly TrayIcon _trayIcon;
+    private readonly NativeMenu _menu;
     private readonly NativeMenuItem _statusMenuItem;
+    private readonly NativeMenuItem _profilesItem;
     private readonly NativeMenu _profilesSubmenu;
-    private readonly NativeMenuItem? _customKeybindsMenuItem;
+    private NativeMenuItem? _customKeybindsMenuItem;
     private bool _disposed;
 
     public AvaloniaTrayService(
@@ -46,7 +48,7 @@ public sealed class AvaloniaTrayService : IDisposable
         };
 
         _profilesSubmenu = new NativeMenu();
-        var profilesItem = new NativeMenuItem("Profiles")
+        _profilesItem = new NativeMenuItem("Profiles")
         {
             Menu = _profilesSubmenu,
         };
@@ -56,29 +58,20 @@ public sealed class AvaloniaTrayService : IDisposable
             Command = _mainViewModel.ExitApplicationCommand,
         };
 
-        var menu = new NativeMenu();
-        menu.Items.Add(openItem);
-        menu.Items.Add(new NativeMenuItemSeparator());
-        menu.Items.Add(_statusMenuItem);
-        menu.Items.Add(profilesItem);
-        if (_mainViewModel.IsShortcutsSupported)
-        {
-            _customKeybindsMenuItem = new NativeMenuItem("Custom Keybinds")
-            {
-                ToggleType = MenuItemToggleType.CheckBox,
-                IsChecked = _mainViewModel.IsShortcutsEnabled,
-                Command = _mainViewModel.ToggleShortcutsEnabledCommand,
-            };
-            menu.Items.Add(_customKeybindsMenuItem);
-        }
-        menu.Items.Add(new NativeMenuItemSeparator());
-        menu.Items.Add(exitItem);
+        _menu = new NativeMenu();
+        _menu.Items.Add(openItem);
+        _menu.Items.Add(new NativeMenuItemSeparator());
+        _menu.Items.Add(_statusMenuItem);
+        _menu.Items.Add(_profilesItem);
+        SyncCustomKeybindsMenuItem();
+        _menu.Items.Add(new NativeMenuItemSeparator());
+        _menu.Items.Add(exitItem);
 
         _trayIcon = new TrayIcon
         {
             Icon = AvaloniaTrayIconFactory.CreateTrayIcon(_application),
             ToolTipText = _mainViewModel.TrayToolTip,
-            Menu = menu,
+            Menu = _menu,
             IsVisible = true,
         };
         _trayIcon.Clicked += OnTrayIconClicked;
@@ -132,10 +125,49 @@ public sealed class AvaloniaTrayService : IDisposable
             _statusMenuItem.Header = _mainViewModel.TrayToolTip;
         }
 
+        if (e.PropertyName is nameof(MainViewModel.IsShortcutsSupported) or null)
+        {
+            SyncCustomKeybindsMenuItem();
+        }
+
         if (_customKeybindsMenuItem is not null &&
             e.PropertyName is nameof(MainViewModel.IsShortcutsEnabled) or null)
         {
             _customKeybindsMenuItem.IsChecked = _mainViewModel.IsShortcutsEnabled;
+        }
+    }
+
+    private void SyncCustomKeybindsMenuItem()
+    {
+        if (_mainViewModel.IsShortcutsSupported)
+        {
+            if (_customKeybindsMenuItem is null)
+            {
+                _customKeybindsMenuItem = new NativeMenuItem("Custom Keybinds")
+                {
+                    ToggleType = MenuItemToggleType.CheckBox,
+                    IsChecked = _mainViewModel.IsShortcutsEnabled,
+                    Command = _mainViewModel.ToggleShortcutsEnabledCommand,
+                };
+                int profilesIndex = _menu.Items.IndexOf(_profilesItem);
+                if (profilesIndex >= 0)
+                {
+                    _menu.Items.Insert(profilesIndex + 1, _customKeybindsMenuItem);
+                }
+                else
+                {
+                    _menu.Items.Add(_customKeybindsMenuItem);
+                }
+            }
+            else
+            {
+                _customKeybindsMenuItem.IsChecked = _mainViewModel.IsShortcutsEnabled;
+            }
+        }
+        else if (_customKeybindsMenuItem is not null)
+        {
+            _menu.Items.Remove(_customKeybindsMenuItem);
+            _customKeybindsMenuItem = null;
         }
     }
 

@@ -754,7 +754,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     private void OnShortcutsSettingsChanged(object? sender, EventArgs e) =>
-        _dispatcher.Invoke(() => OnPropertyChanged(nameof(IsShortcutsEnabled)));
+        _dispatcher.Invoke(() =>
+        {
+            OnPropertyChanged(nameof(IsShortcutsSupported));
+            OnPropertyChanged(nameof(IsShortcutsEnabled));
+        });
 
     public async Task SelectProfileByIdAsync(string profileId)
     {

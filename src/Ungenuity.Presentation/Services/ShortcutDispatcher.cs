@@ -61,6 +61,12 @@ public sealed class ShortcutDispatcher : IDisposable
 
     public bool IsSupported => _shortcutService.IsSupported;
 
+    public string? UnavailableReason => _shortcutService.UnavailableReason;
+
+    public string? UnavailableBadgeText => _shortcutService.UnavailableBadgeText;
+
+    public string? PlatformNote => _shortcutService.PlatformNote;
+
     public bool IsEnabled
     {
         get
@@ -125,6 +131,7 @@ public sealed class ShortcutDispatcher : IDisposable
 
         _spatialAudio.PropertyChanged += OnSpatialAudioPropertyChanged;
         _shortcutService.ShortcutTriggered += OnShortcutTriggered;
+        _shortcutService.AvailabilityChanged += OnShortcutAvailabilityChanged;
 
         ShortcutSettings settings = CurrentSettings;
         _shortcutService.UpdateConfiguration(settings.Enabled, settings.Bindings);
@@ -352,6 +359,16 @@ public sealed class ShortcutDispatcher : IDisposable
                 await ToggleSpatialAudioAsync().ConfigureAwait(false);
                 break;
         }
+    }
+
+    private void OnShortcutAvailabilityChanged(object? sender, EventArgs e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnShortcutTriggered(object? sender, ShortcutTriggeredEventArgs e)
@@ -599,6 +616,7 @@ public sealed class ShortcutDispatcher : IDisposable
         {
             _spatialAudio.PropertyChanged -= OnSpatialAudioPropertyChanged;
             _shortcutService.ShortcutTriggered -= OnShortcutTriggered;
+            _shortcutService.AvailabilityChanged -= OnShortcutAvailabilityChanged;
         }
 
         if (shouldReleaseHold)

@@ -98,7 +98,8 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
         string fileName,
         IReadOnlyList<string> arguments,
         bool redirectStandardOutput = false,
-        bool redirectStandardError = false)
+        bool redirectStandardError = false,
+        bool redirectStandardInput = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -108,6 +109,7 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
             FileName = fileName,
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = redirectStandardInput,
             RedirectStandardOutput = redirectStandardOutput,
             RedirectStandardError = true,
         };
@@ -134,7 +136,7 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
             process.BeginErrorReadLine();
         }
 
-        return new ManagedLinuxProcess(process, redirectStandardOutput);
+        return new ManagedLinuxProcess(process, redirectStandardOutput, redirectStandardInput);
     }
 
     public string? FindExecutable(string executableName)
@@ -232,12 +234,17 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
         private readonly Lock _gate = new();
         private readonly System.Diagnostics.Process _process;
         private readonly bool _hasRedirectedStdout;
+        private readonly bool _hasRedirectedStdin;
         private bool _disposed;
 
-        public ManagedLinuxProcess(System.Diagnostics.Process process, bool hasRedirectedStdout)
+        public ManagedLinuxProcess(
+            System.Diagnostics.Process process,
+            bool hasRedirectedStdout,
+            bool hasRedirectedStdin)
         {
             _process = process;
             _hasRedirectedStdout = hasRedirectedStdout;
+            _hasRedirectedStdin = hasRedirectedStdin;
         }
 
         public int? ProcessId
@@ -285,6 +292,9 @@ public sealed class LinuxProcessRunner : ILinuxProcessRunner
                 }
             }
         }
+
+        public Stream? StandardInputStream =>
+            _hasRedirectedStdin && !_disposed ? _process.StandardInput.BaseStream : null;
 
         public Stream? StandardOutputStream =>
             _hasRedirectedStdout && !_disposed ? _process.StandardOutput.BaseStream : null;
