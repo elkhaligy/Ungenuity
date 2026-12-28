@@ -20,11 +20,13 @@
         Foreground="{DynamicResource TextPrimary}"
         WindowStartupLocation="CenterScreen">
 
-  <Border Name="PART_WindowRoot"
-          Background="{DynamicResource BgBase}"
-          BorderBrush="{DynamicResource BorderSubtle}"
-          BorderThickness="1">
-    <Grid ColumnDefinitions="220,*">
+  <Grid>
+    <Border Name="PART_WindowRoot"
+            Background="{DynamicResource BgBase}"
+            BorderBrush="{DynamicResource BorderSubtle}"
+            BorderThickness="1"
+            ClipToBounds="True">
+      <Grid ColumnDefinitions="220,*">
 
       <!-- Left Navigation Rail (220px) -->
       <Border Grid.Column="0"
@@ -38,7 +40,8 @@
           <Border DockPanel.Dock="Top"
                   Background="Transparent"
                   Padding="4,0,4,20"
-                  chrome:WindowDecorationProperties.ElementRole="TitleBar">
+                  chrome:WindowDecorationProperties.ElementRole="TitleBar"
+                  PointerPressed="OnTitleBarPointerPressed">
             <StackPanel Orientation="Horizontal" Spacing="10">
               <controls:UngenuityLogo Width="32"
                                       Height="32"
@@ -129,7 +132,8 @@
                 BorderBrush="{DynamicResource BorderSubtle}"
                 BorderThickness="0,0,0,1"
                 Padding="20,0,12,0"
-                chrome:WindowDecorationProperties.ElementRole="TitleBar">
+                chrome:WindowDecorationProperties.ElementRole="TitleBar"
+                PointerPressed="OnTitleBarPointerPressed">
           <Grid ColumnDefinitions="Auto,*,Auto">
 
             <!-- Active Profile Selector + Actions -->
@@ -443,6 +447,78 @@
         </Grid>
 
       </DockPanel>
+      </Grid>
+    </Border>
+
+    <Border Name="PART_WindowChromeOutline"
+            IsHitTestVisible="False"
+            IsVisible="False"
+            Background="Transparent"
+            BorderBrush="{DynamicResource BorderSubtle}"
+            BorderThickness="1" />
+
+    <Grid Name="PART_LinuxResizeGrips"
+          IsVisible="False">
+      <Border Height="6"
+              Margin="12,0,12,0"
+              VerticalAlignment="Top"
+              Background="Transparent"
+              Cursor="TopSide"
+              Tag="{x:Static WindowEdge.North}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Height="6"
+              Margin="12,0,12,0"
+              VerticalAlignment="Bottom"
+              Background="Transparent"
+              Cursor="BottomSide"
+              Tag="{x:Static WindowEdge.South}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="6"
+              Margin="0,12,0,12"
+              HorizontalAlignment="Left"
+              Background="Transparent"
+              Cursor="LeftSide"
+              Tag="{x:Static WindowEdge.West}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="6"
+              Margin="0,12,0,12"
+              HorizontalAlignment="Right"
+              Background="Transparent"
+              Cursor="RightSide"
+              Tag="{x:Static WindowEdge.East}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="12"
+              Height="12"
+              HorizontalAlignment="Left"
+              VerticalAlignment="Top"
+              Background="Transparent"
+              Cursor="TopLeftCorner"
+              Tag="{x:Static WindowEdge.NorthWest}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="12"
+              Height="12"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Top"
+              Background="Transparent"
+              Cursor="TopRightCorner"
+              Tag="{x:Static WindowEdge.NorthEast}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="12"
+              Height="12"
+              HorizontalAlignment="Left"
+              VerticalAlignment="Bottom"
+              Background="Transparent"
+              Cursor="BottomLeftCorner"
+              Tag="{x:Static WindowEdge.SouthWest}"
+              PointerPressed="OnResizeGripPointerPressed" />
+      <Border Width="12"
+              Height="12"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Bottom"
+              Background="Transparent"
+              Cursor="BottomRightCorner"
+              Tag="{x:Static WindowEdge.SouthEast}"
+              PointerPressed="OnResizeGripPointerPressed" />
     </Grid>
-  </Border>
+  </Grid>
 </Window>
