@@ -1,0 +1,309 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 3.0.0; defaults to Directory.Build.props)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  NFPM_VERSION: '2.49.2'
+  RNNOISE_TAG: 'v1.22'
+  RNNOISE_ZIP_SHA256: 'df97df45a4ce81709ec20db75d3f771e4fcad33c5b863d1c29a87e9a49f186aa'
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          is_tag="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            raw="${GITHUB_REF#refs/tags/v}"
+            is_tag="true"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            raw="${INPUT_VERSION#v}"
+          else
+            raw="$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' Directory.Build.props | head -n 1 | tr -d '[:space:]')"
+          fi
+
+          if [[ ! "${raw}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid resolved version: '${raw}'" >&2
+            exit 1
+          fi
+
+          is_prerelease="false"
+          if [[ "${raw}" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          echo "version=${raw}" >> "${GITHUB_OUTPUT}"
+          echo "is_tag=${is_tag}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${is_prerelease}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved version=${raw} (is_tag=${is_tag}, is_prerelease=${is_prerelease})"
+
+  build-windows:
+    name: Build Windows Installer (win-x64)
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Ensure Inno Setup (ISCC.exe) is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if ($null -eq $iscc) {
+            $candidates = @(
+              (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+              (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 7\ISCC.exe"),
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 7\ISCC.exe")
+            )
+            if (-not ($candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) })) {
+              choco install innosetup -y --no-progress
+            }
+          }
+
+      - name: Build & test Windows installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: .\scripts\build-release.ps1 -Version "$env:VERSION"
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: artifacts/release/Ungenuity-Setup-v${{ needs.resolve-version.outputs.version }}-win-x64.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Packages (linux-x64)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Run cross-platform unit tests
+        run: dotnet test tests/Ungenuity.Tests/Ungenuity.Tests.csproj -c Release
+
+      - name: Publish Ungenuity.App.Avalonia (linux-x64 self-contained)
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf artifacts/publish/linux-x64 artifacts/release
+          mkdir -p artifacts/publish/linux-x64 artifacts/release
+
+          dotnet publish src/Ungenuity.App.Avalonia/Ungenuity.App.Avalonia.csproj \
+            -c Release \
+            -f net10.0 \
+            -r linux-x64 \
+            --self-contained true \
+            -p:DebugSymbols=false \
+            -p:DebugType=none \
+            -p:Version="${VERSION}" \
+            -o artifacts/publish/linux-x64
+
+          chmod +x artifacts/publish/linux-x64/Ungenuity
+          if find artifacts/publish/linux-x64 -type f -name '*.pdb' | grep -q .; then
+            echo "Unexpected .pdb files found in Linux publish directory." >&2
+            find artifacts/publish/linux-x64 -type f -name '*.pdb' >&2
+            exit 1
+          fi
+
+      - name: Download & verify bundled RNNoise LADSPA plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          rnnoise_zip="${tmp_dir}/linux-rnnoise.zip"
+          curl -fsSL \
+            "https://github.com/werman/noise-suppression-for-voice/releases/download/${RNNOISE_TAG}/linux-rnnoise.zip" \
+            -o "${rnnoise_zip}"
+
+          echo "${RNNOISE_ZIP_SHA256}  ${rnnoise_zip}" | sha256sum -c -
+
+          unzip -q "${rnnoise_zip}" -d "${tmp_dir}/extracted"
+          so_path="$(find "${tmp_dir}/extracted" -type f -name 'librnnoise_ladspa.so' | head -n 1)"
+          if [[ -z "${so_path}" || ! -f "${so_path}" ]]; then
+            echo "Could not locate librnnoise_ladspa.so inside linux-rnnoise.zip" >&2
+            find "${tmp_dir}/extracted" -maxdepth 4 >&2
+            exit 1
+          fi
+
+          mkdir -p artifacts/linux-rnnoise
+          cp "${so_path}" artifacts/linux-rnnoise/librnnoise_ladspa.so
+          chmod 0644 artifacts/linux-rnnoise/librnnoise_ladspa.so
+          echo "Extracted RNNoise LADSPA plugin from ${so_path}"
+
+      - name: Install pinned nfpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          archive="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          base_url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+          curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+
+          (
+            cd "${tmp_dir}"
+            grep "  ${archive}\$" checksums.txt | sha256sum -c -
+          )
+
+          tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}" nfpm
+          install -m 0755 "${tmp_dir}/nfpm" /usr/local/bin/nfpm
+          nfpm --version
+
+      - name: Build .deb, .rpm, and .pkg.tar.zst packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          config_tmp="$(mktemp /tmp/nfpm-XXXXXX.yaml)"
+          trap 'rm -f "${config_tmp}"' EXIT
+
+          sed "s/^version: .*/version: \"${VERSION}\"/" packaging/linux/nfpm.yaml > "${config_tmp}"
+
+          nfpm package --config "${config_tmp}" --packager deb --target "artifacts/release/ungenuity_${VERSION}_amd64.deb"
+          nfpm package --config "${config_tmp}" --packager rpm --target "artifacts/release/ungenuity-${VERSION}-1.x86_64.rpm"
+          nfpm package --config "${config_tmp}" --packager archlinux --target "artifacts/release/ungenuity-${VERSION}-1-x86_64.pkg.tar.zst"
+
+          ls -lh artifacts/release/
+
+      - name: Sanity-check .deb archive contents
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          deb_file="artifacts/release/ungenuity_${VERSION}_amd64.deb"
+          dpkg-deb -I "${deb_file}"
+          contents="$(dpkg-deb -c "${deb_file}")"
+
+          for required in \
+            "/usr/bin/ungenuity" \
+            "/usr/lib/ungenuity/Ungenuity" \
+            "/usr/lib/ungenuity/ladspa/librnnoise_ladspa.so" \
+            "/usr/lib/udev/rules.d/60-ungenuity.rules" \
+            "/usr/share/applications/io.github.omarafifi_1.Ungenuity.desktop" \
+            "/usr/share/icons/hicolor/256x256/apps/io.github.omarafifi_1.Ungenuity.png" \
+            "/usr/share/doc/ungenuity/THIRD-PARTY-LICENSES.txt"; do
+            if ! grep -Fq "${required}" <<< "${contents}"; then
+              echo "Missing expected entry in ${deb_file}: ${required}" >&2
+              exit 1
+            fi
+          done
+
+          echo "Verified all required entries in ${deb_file}."
+
+      - name: Upload Linux packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            artifacts/release/ungenuity_${{ needs.resolve-version.outputs.version }}_amd64.deb
+            artifacts/release/ungenuity-${{ needs.resolve-version.outputs.version }}-1.x86_64.rpm
+            artifacts/release/ungenuity-${{ needs.resolve-version.outputs.version }}-1-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  package-and-release:
+    name: Assemble Checksums & Publish Release
+    needs: [resolve-version, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum \
+            "Ungenuity-Setup-v${VERSION}-win-x64.exe" \
+            "ungenuity_${VERSION}_amd64.deb" \
+            "ungenuity-${VERSION}-1.x86_64.rpm" \
+            "ungenuity-${VERSION}-1-x86_64.pkg.tar.zst" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ungenuity-release-v${{ needs.resolve-version.outputs.version }}
+          path: |
+            dist/Ungenuity-Setup-v${{ needs.resolve-version.outputs.version }}-win-x64.exe
+            dist/ungenuity_${{ needs.resolve-version.outputs.version }}_amd64.deb
+            dist/ungenuity-${{ needs.resolve-version.outputs.version }}-1.x86_64.rpm
+            dist/ungenuity-${{ needs.resolve-version.outputs.version }}-1-x86_64.pkg.tar.zst
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          prerelease_flag=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPO}" \
+            --title "Ungenuity ${TAG}" \
+            --generate-notes \
+            "${prerelease_flag[@]}" \
+            "dist/Ungenuity-Setup-v${VERSION}-win-x64.exe" \
+            "dist/ungenuity_${VERSION}_amd64.deb" \
+            "dist/ungenuity-${VERSION}-1.x86_64.rpm" \
+            "dist/ungenuity-${VERSION}-1-x86_64.pkg.tar.zst" \
+            "dist/SHA256SUMS.txt"
