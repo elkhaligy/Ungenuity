@@ -106,7 +106,7 @@ public static class AvaloniaCompositionRoot
         {
             if (forceFallbackPlatform)
             {
-                return PortableUpdateInstaller.Instance;
+                return NoOpUpdateInstaller.Instance;
             }
 
             IPlatformShellService shell = sp.GetRequiredService<IPlatformShellService>();
@@ -120,7 +120,7 @@ public static class AvaloniaCompositionRoot
                 return new LinuxPackageUpdateInstaller(shell);
             }
 
-            return PortableUpdateInstaller.Instance;
+            return NoOpUpdateInstaller.Instance;
         });
         services.AddSingleton<IUpdateService>(sp => forceFallbackPlatform
             ? new NoOpUpdateService(GitHubUpdateService.ResolveCurrentVersion())

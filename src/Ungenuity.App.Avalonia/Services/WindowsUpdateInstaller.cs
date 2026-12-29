@@ -48,21 +48,3 @@ internal sealed class WindowsUpdateInstaller : IPlatformUpdateInstaller
             ErrorMessage: "Installer launch was canceled or blocked. You can retry or download from GitHub."));
     }
 }
-
-internal sealed class PortableUpdateInstaller : IPlatformUpdateInstaller
-{
-    public static PortableUpdateInstaller Instance { get; } = new();
-
-    public AppInstallKind InstallKind => AppInstallKind.Portable;
-
-    public PlatformUpdatePackageSpec? PackageSpec => null;
-
-    public UpdateDownloadPhase InstallPhase => UpdateDownloadPhase.LaunchingInstaller;
-
-    public Task<UpdateInstallResult> InstallVerifiedPackageAsync(
-        string packagePath,
-        CancellationToken cancellationToken = default) =>
-        Task.FromResult(new UpdateInstallResult(
-            Succeeded: false,
-            ErrorMessage: "In-app package installation is not supported for portable builds."));
-}
