@@ -462,7 +462,7 @@ public sealed class GitHubUpdateServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task UpdateViewModel_InProcessPackageInstaller_InstallsAndRelaunches_AndHandlesCancelOrError()
+    public async Task UpdateViewModel_PlatformUpdateInstaller_InstallsAndHandlesCancelOrError()
     {
         string pkgPath = Path.Combine(_tempDir, "ungenuity_3.1.0_amd64.deb");
         Directory.CreateDirectory(_tempDir);
@@ -479,32 +479,27 @@ public sealed class GitHubUpdateServiceTests : IDisposable
             ChecksumsDownloadUrl: "https://example.test/SHA256SUMS.txt");
 
         var settingsStore = new JsonAppSettingsStore(Path.Combine(_tempDir, "managed-settings.json"));
-        var shell = new RecordingShell
-        {
-            UsesInProcessPackageInstaller = true,
-            PackageInstallResult = new UpdateInstallResult(Succeeded: true),
-        };
+        var shell = new RecordingShell();
+        var installer = new FakePlatformUpdateInstaller(
+            UpdateDownloadPhase.InstallingUpdate,
+            new UpdateInstallResult(Succeeded: true));
         var updateService = new FakeUpdateService(AppInstallKind.Installed, release, pkgPath);
 
-        using var vm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan);
+        using var vm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan, installer);
 
         await vm.CheckForUpdatesAsync();
         Assert.Equal("Download & Install", vm.PrimaryUpdateActionLabel);
 
         await vm.ApplyUpdateCommand.ExecuteAsync(null);
-        Assert.Equal(pkgPath, shell.LastInstalledPackagePath);
-        Assert.True(shell.RelaunchRequested);
-        Assert.False(shell.ExitRequested);
-        Assert.False(File.Exists(pkgPath));
+        Assert.Equal(pkgPath, installer.LastInstalledPackagePath);
+        Assert.Equal(UpdateDownloadPhase.InstallingUpdate, vm.ActiveDownloadPhase);
 
         // Canceled prompt resets UI and surfaces status notice
-        var canceledShell = new RecordingShell
-        {
-            UsesInProcessPackageInstaller = true,
-            PackageInstallResult = new UpdateInstallResult(Succeeded: false, WasCanceled: true, ErrorMessage: "Authentication was canceled or denied."),
-        };
+        var canceledInstaller = new FakePlatformUpdateInstaller(
+            UpdateDownloadPhase.InstallingUpdate,
+            new UpdateInstallResult(Succeeded: false, WasCanceled: true, ErrorMessage: "Authentication was canceled or denied."));
         string? reportedTitle = null;
-        using var cancelVm = new UpdateViewModel(updateService, settingsStore, canceledShell, new SyncDispatcher(), Timeout.InfiniteTimeSpan)
+        using var cancelVm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan, canceledInstaller)
         {
             StatusReporter = (title, _, _) => reportedTitle = title,
         };
@@ -512,18 +507,15 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         await cancelVm.CheckForUpdatesAsync();
         await cancelVm.ApplyUpdateCommand.ExecuteAsync(null);
         Assert.False(cancelVm.IsDownloadingUpdate);
-        Assert.False(canceledShell.RelaunchRequested);
         Assert.Equal("Update Canceled", reportedTitle);
 
         // Failed install resets UI and reports error
-        var failedShell = new RecordingShell
-        {
-            UsesInProcessPackageInstaller = true,
-            PackageInstallResult = new UpdateInstallResult(Succeeded: false, ErrorMessage: "dpkg dependency error"),
-        };
+        var failedInstaller = new FakePlatformUpdateInstaller(
+            UpdateDownloadPhase.InstallingUpdate,
+            new UpdateInstallResult(Succeeded: false, ErrorMessage: "dpkg dependency error"));
         string? failTitle = null;
         string? failMessage = null;
-        using var failVm = new UpdateViewModel(updateService, settingsStore, failedShell, new SyncDispatcher(), Timeout.InfiniteTimeSpan)
+        using var failVm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan, failedInstaller)
         {
             StatusReporter = (title, msg, _) =>
             {
@@ -535,7 +527,6 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         await failVm.CheckForUpdatesAsync();
         await failVm.ApplyUpdateCommand.ExecuteAsync(null);
         Assert.False(failVm.IsDownloadingUpdate);
-        Assert.False(failedShell.RelaunchRequested);
         Assert.Equal("Update Failed", failTitle);
         Assert.Equal("dpkg dependency error", failMessage);
     }
@@ -577,29 +568,35 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         }
     }
 
+    private sealed class FakePlatformUpdateInstaller(
+        UpdateDownloadPhase installPhase,
+        UpdateInstallResult result) : IPlatformUpdateInstaller
+    {
+        public string? LastInstalledPackagePath { get; private set; }
+        public AppInstallKind InstallKind => AppInstallKind.Installed;
+        public PlatformUpdatePackageSpec? PackageSpec => null;
+        public UpdateDownloadPhase InstallPhase => installPhase;
+
+        public Task<UpdateInstallResult> InstallVerifiedPackageAsync(
+            string packagePath,
+            CancellationToken cancellationToken = default)
+        {
+            LastInstalledPackagePath = packagePath;
+            return Task.FromResult(result);
+        }
+    }
+
     private sealed class RecordingShell : IPlatformShellService
     {
         public string? LastOpenedUrl { get; private set; }
         public (string FilePath, string Arguments)? LastLaunchedProcess { get; private set; }
-        public string? LastInstalledPackagePath { get; private set; }
-        public bool UsesInProcessPackageInstaller { get; set; }
-        public UpdateInstallResult PackageInstallResult { get; set; } = new(Succeeded: true);
         public bool ExitRequested { get; private set; }
-        public bool RelaunchRequested { get; private set; }
         public bool SupportsLaunchOnStartup => false;
         public bool IsLaunchOnStartupEnabled() => false;
         public void SetLaunchOnStartupEnabled(bool enabled) { }
         public bool TryOpenUrl(string url) { LastOpenedUrl = url; return true; }
         public bool TryLaunchProcess(string filePath, string arguments) { LastLaunchedProcess = (filePath, arguments); return true; }
-        public Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
-            string packagePath,
-            CancellationToken cancellationToken = default)
-        {
-            LastInstalledPackagePath = packagePath;
-            return Task.FromResult(PackageInstallResult);
-        }
         public void RequestExitApplication() => ExitRequested = true;
-        public void RequestRelaunchApplication() => RelaunchRequested = true;
     }
 
     private sealed class SyncDispatcher : IUiDispatcher

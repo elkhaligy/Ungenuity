@@ -2,7 +2,9 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
+using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
+using Ungenuity.Presentation.Services;
 
 namespace Ungenuity.App.Avalonia.Services;
 
@@ -12,6 +14,69 @@ internal enum LinuxPackageFormat
     Deb,
     Rpm,
     ArchPkg,
+}
+
+internal sealed class LinuxPackageUpdateInstaller : IPlatformUpdateInstaller
+{
+    private readonly IPlatformShellService _platformShell;
+    private readonly Lazy<LinuxPackageFormat> _packageFormat;
+    private readonly Func<string, LinuxPackageFormat, CancellationToken, Task<UpdateInstallResult>> _installRunner;
+
+    public LinuxPackageUpdateInstaller(
+        IPlatformShellService platformShell,
+        string? appDirectoryOverride = null,
+        Func<LinuxPackageFormat>? formatDetector = null,
+        Func<string, LinuxPackageFormat, CancellationToken, Task<UpdateInstallResult>>? installRunner = null)
+    {
+        _platformShell = platformShell ?? throw new ArgumentNullException(nameof(platformShell));
+        _packageFormat = new Lazy<LinuxPackageFormat>(formatDetector ?? (() =>
+            LinuxPackageUpdater.DetectPackageFormat(
+                appDirectoryOverride ?? AppContext.BaseDirectory,
+                isLinux: OperatingSystem.IsLinux(),
+                RuntimeInformation.OSArchitecture)));
+        _installRunner = installRunner ?? LinuxPackageUpdater.InstallPackageAsync;
+    }
+
+    public AppInstallKind InstallKind =>
+        _packageFormat.Value != LinuxPackageFormat.None
+            ? AppInstallKind.Installed
+            : AppInstallKind.Portable;
+
+    public PlatformUpdatePackageSpec? PackageSpec =>
+        LinuxPackageUpdater.GetPackageSpec(_packageFormat.Value);
+
+    public UpdateDownloadPhase InstallPhase => UpdateDownloadPhase.InstallingUpdate;
+
+    public async Task<UpdateInstallResult> InstallVerifiedPackageAsync(
+        string packagePath,
+        CancellationToken cancellationToken = default)
+    {
+        UpdateInstallResult result = await _installRunner(packagePath, _packageFormat.Value, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (result.Succeeded)
+        {
+            TryDeleteTempPackage(packagePath);
+            _platformShell.RequestRelaunchApplication();
+        }
+
+        return result;
+    }
+
+    private static void TryDeleteTempPackage(string packagePath)
+    {
+        try
+        {
+            if (File.Exists(packagePath))
+            {
+                File.Delete(packagePath);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of installed temporary package.
+        }
+    }
 }
 
 /// <summary>

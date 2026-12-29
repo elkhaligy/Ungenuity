@@ -1,5 +1,3 @@
-using Ungenuity.Core.Models;
-
 namespace Ungenuity.Presentation.Services;
 
 public interface IPlatformShellService
@@ -21,17 +19,6 @@ public interface IPlatformShellService
     bool TryOpenUrl(string url) => false;
 
     bool TryLaunchProcess(string filePath, string arguments) => false;
-
-    bool UsesInProcessPackageInstaller => false;
-
-    PlatformUpdatePackageSpec? GetManagedUpdatePackageSpec() => null;
-
-    Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
-        string packagePath,
-        CancellationToken cancellationToken = default) =>
-        Task.FromResult(new UpdateInstallResult(
-            Succeeded: false,
-            ErrorMessage: "In-app package installation is not supported on this platform."));
 
     void RequestShowMainWindow()
     {

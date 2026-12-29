@@ -102,10 +102,30 @@ public static class AvaloniaCompositionRoot
 
             return new JsonAppSettingsStore(settingsPath);
         });
+        services.AddSingleton<IPlatformUpdateInstaller>(sp =>
+        {
+            if (forceFallbackPlatform)
+            {
+                return PortableUpdateInstaller.Instance;
+            }
+
+            IPlatformShellService shell = sp.GetRequiredService<IPlatformShellService>();
+            if (OperatingSystem.IsWindows())
+            {
+                return new WindowsUpdateInstaller(shell);
+            }
+
+            if (effectiveIsLinux)
+            {
+                return new LinuxPackageUpdateInstaller(shell);
+            }
+
+            return PortableUpdateInstaller.Instance;
+        });
         services.AddSingleton<IUpdateService>(sp => forceFallbackPlatform
             ? new NoOpUpdateService(GitHubUpdateService.ResolveCurrentVersion())
             : new GitHubUpdateService(
-                managedPackageSpec: sp.GetRequiredService<IPlatformShellService>().GetManagedUpdatePackageSpec()));
+                managedPackageSpec: sp.GetRequiredService<IPlatformUpdateInstaller>().PackageSpec));
 
         // Platform-agnostic Avalonia UI adapters & shared Presentation services/ViewModels
         services.AddSingleton<IUiDispatcher, AvaloniaUiDispatcher>();
@@ -131,7 +151,8 @@ public static class AvaloniaCompositionRoot
             sp.GetRequiredService<IAppSettingsStore>(),
             sp.GetRequiredService<IPlatformShellService>(),
             sp.GetRequiredService<IUiDispatcher>(),
-            startupCheckDelay: forceFallbackPlatform ? Timeout.InfiniteTimeSpan : null));
+            startupCheckDelay: forceFallbackPlatform ? Timeout.InfiniteTimeSpan : null,
+            updateInstaller: sp.GetRequiredService<IPlatformUpdateInstaller>()));
         services.AddSingleton(sp => new DeviceDiagnosticsViewModel(
             sp.GetRequiredService<IAudioPrerequisitesChecker>(),
             sp.GetRequiredService<IDspConfigWriter>(),

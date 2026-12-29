@@ -1,5 +1,6 @@
 using Ungenuity.App.Avalonia.Services;
 using Ungenuity.Core.Models;
+using Ungenuity.Presentation.Services;
 using CpuArchitecture = System.Runtime.InteropServices.Architecture;
 
 namespace Ungenuity.Tests;
@@ -142,5 +143,52 @@ public sealed class LinuxPackageUpdaterTests
             out _,
             out _,
             executableExists: exe => exe != "pkexec"));
+    }
+
+    [Fact]
+    public async Task LinuxPackageUpdateInstaller_DeletesTempPackageAndRelaunchesOnSuccess()
+    {
+        string tempPkg = Path.Combine(Path.GetTempPath(), $"ungenuity_test_{Guid.NewGuid():N}.deb");
+        File.WriteAllText(tempPkg, "fake-deb");
+
+        try
+        {
+            var shell = new StubShell();
+            LinuxPackageFormat? observedFormat = null;
+            var installer = new LinuxPackageUpdateInstaller(
+                shell,
+                formatDetector: () => LinuxPackageFormat.Deb,
+                installRunner: (_, fmt, _) =>
+                {
+                    observedFormat = fmt;
+                    return Task.FromResult(new UpdateInstallResult(Succeeded: true));
+                });
+
+            Assert.Equal(AppInstallKind.Installed, installer.InstallKind);
+            Assert.Equal(UpdateDownloadPhase.InstallingUpdate, installer.InstallPhase);
+            Assert.Equal("ungenuity_{version}_amd64.deb", installer.PackageSpec?.ExactFileNameTemplate);
+
+            UpdateInstallResult result = await installer.InstallVerifiedPackageAsync(tempPkg);
+            Assert.True(result.Succeeded);
+            Assert.Equal(LinuxPackageFormat.Deb, observedFormat);
+            Assert.True(shell.RelaunchRequested);
+            Assert.False(File.Exists(tempPkg));
+        }
+        finally
+        {
+            if (File.Exists(tempPkg))
+            {
+                File.Delete(tempPkg);
+            }
+        }
+    }
+
+    private sealed class StubShell : IPlatformShellService
+    {
+        public bool RelaunchRequested { get; private set; }
+        public bool SupportsLaunchOnStartup => false;
+        public bool IsLaunchOnStartupEnabled() => false;
+        public void SetLaunchOnStartupEnabled(bool enabled) { }
+        public void RequestRelaunchApplication() => RelaunchRequested = true;
     }
 }

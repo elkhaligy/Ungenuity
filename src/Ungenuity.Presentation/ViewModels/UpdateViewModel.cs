@@ -17,6 +17,7 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
     private readonly IUpdateService _updateService;
     private readonly IAppSettingsStore _appSettingsStore;
     private readonly IPlatformShellService _platformShell;
+    private readonly IPlatformUpdateInstaller _updateInstaller;
     private readonly IUiDispatcher _dispatcher;
     private readonly TimeSpan _startupCheckDelay;
     private readonly CancellationTokenSource _disposeCts = new();
@@ -29,13 +30,15 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         IAppSettingsStore appSettingsStore,
         IPlatformShellService platformShell,
         IUiDispatcher dispatcher,
-        TimeSpan? startupCheckDelay = null)
+        TimeSpan? startupCheckDelay = null,
+        IPlatformUpdateInstaller? updateInstaller = null)
     {
         _updateService = updateService ?? throw new ArgumentNullException(nameof(updateService));
         _appSettingsStore = appSettingsStore ?? throw new ArgumentNullException(nameof(appSettingsStore));
         _platformShell = platformShell ?? throw new ArgumentNullException(nameof(platformShell));
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _startupCheckDelay = startupCheckDelay ?? DefaultStartupCheckDelay;
+        _updateInstaller = updateInstaller ?? new DefaultShellUpdateInstaller(_platformShell, _updateService.InstallKind);
 
         AppSettings settings = _appSettingsStore.Load();
         _suppressSettingPersistence = true;
@@ -406,48 +409,9 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (_platformShell.UsesInProcessPackageInstaller)
-        {
-            await ApplyManagedPackageUpdateAsync(downloadResult.InstallerPath).ConfigureAwait(false);
-            return;
-        }
-
         await _dispatcher.InvokeAsync(() =>
         {
-            ActiveDownloadPhase = UpdateDownloadPhase.LaunchingInstaller;
-            IsDownloadIndeterminate = true;
-            StatusText = UpdateBannerSummary;
-        }).ConfigureAwait(false);
-
-        bool launched = _platformShell.TryLaunchProcess(
-            downloadResult.InstallerPath,
-            GitHubUpdateService.InstallerSilentArguments);
-
-        if (launched)
-        {
-            await _dispatcher.InvokeAsync(() =>
-            {
-                StatusText = UpdateBannerSummary;
-                _platformShell.RequestExitApplication();
-            }).ConfigureAwait(false);
-        }
-        else
-        {
-            const string launchError = "Installer launch was canceled or blocked. You can retry or download from GitHub.";
-            await _dispatcher.InvokeAsync(() =>
-            {
-                ResetDownloadStateOnUi();
-                StatusText = launchError;
-                StatusReporter?.Invoke("Update Launch Canceled", launchError, true);
-            }).ConfigureAwait(false);
-        }
-    }
-
-    private async Task ApplyManagedPackageUpdateAsync(string packagePath)
-    {
-        await _dispatcher.InvokeAsync(() =>
-        {
-            ActiveDownloadPhase = UpdateDownloadPhase.InstallingUpdate;
+            ActiveDownloadPhase = _updateInstaller.InstallPhase;
             IsDownloadIndeterminate = true;
             StatusText = UpdateBannerSummary;
         }).ConfigureAwait(false);
@@ -455,8 +419,8 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         UpdateInstallResult installResult;
         try
         {
-            installResult = await _platformShell
-                .InstallVerifiedUpdatePackageAsync(packagePath, _disposeCts.Token)
+            installResult = await _updateInstaller
+                .InstallVerifiedPackageAsync(downloadResult.InstallerPath, _disposeCts.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -475,18 +439,18 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
 
         if (installResult.Succeeded)
         {
-            TryDeleteTempPackage(packagePath);
             await _dispatcher.InvokeAsync(() =>
             {
                 StatusText = UpdateBannerSummary;
-                _platformShell.RequestRelaunchApplication();
             }).ConfigureAwait(false);
             return;
         }
 
         if (installResult.WasCanceled)
         {
-            const string cancelError = "Update installation was canceled. You can retry or download from GitHub.";
+            string cancelError = string.IsNullOrWhiteSpace(installResult.ErrorMessage)
+                ? "Update installation was canceled. You can retry or download from GitHub."
+                : installResult.ErrorMessage;
             await _dispatcher.InvokeAsync(() =>
             {
                 ResetDownloadStateOnUi();
@@ -497,7 +461,7 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         }
 
         string failureMessage = string.IsNullOrWhiteSpace(installResult.ErrorMessage)
-            ? "Package installation failed. You can retry or download from GitHub."
+            ? "Update installation failed. You can retry or download from GitHub."
             : installResult.ErrorMessage;
         await _dispatcher.InvokeAsync(() =>
         {
@@ -505,21 +469,6 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
             StatusText = failureMessage;
             StatusReporter?.Invoke("Update Failed", failureMessage, true);
         }).ConfigureAwait(false);
-    }
-
-    private static void TryDeleteTempPackage(string packagePath)
-    {
-        try
-        {
-            if (File.Exists(packagePath))
-            {
-                File.Delete(packagePath);
-            }
-        }
-        catch
-        {
-            // Best-effort cleanup of installed temporary package.
-        }
     }
 
     private void ApplyDownloadProgressOnUi(UpdateDownloadProgress update)
@@ -638,5 +587,36 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
     private sealed class InlineProgress<T>(Action<T> handler) : IProgress<T>
     {
         public void Report(T value) => handler(value);
+    }
+
+    private sealed class DefaultShellUpdateInstaller(
+        IPlatformShellService platformShell,
+        AppInstallKind installKind) : IPlatformUpdateInstaller
+    {
+        public AppInstallKind InstallKind => installKind;
+
+        public PlatformUpdatePackageSpec? PackageSpec => null;
+
+        public UpdateDownloadPhase InstallPhase => UpdateDownloadPhase.LaunchingInstaller;
+
+        public Task<UpdateInstallResult> InstallVerifiedPackageAsync(
+            string packagePath,
+            CancellationToken cancellationToken = default)
+        {
+            bool launched = platformShell.TryLaunchProcess(
+                packagePath,
+                GitHubUpdateService.InstallerSilentArguments);
+
+            if (launched)
+            {
+                platformShell.RequestExitApplication();
+                return Task.FromResult(new UpdateInstallResult(Succeeded: true));
+            }
+
+            return Task.FromResult(new UpdateInstallResult(
+                Succeeded: false,
+                WasCanceled: true,
+                ErrorMessage: "Installer launch was canceled or blocked. You can retry or download from GitHub."));
+        }
     }
 }

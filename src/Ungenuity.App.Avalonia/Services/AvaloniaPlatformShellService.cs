@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input.Platform;
@@ -28,7 +27,6 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
     private readonly string _executablePath;
     private readonly bool _useLinuxAutostart;
     private readonly string? _linuxAutostartDirectory;
-    private readonly Lazy<LinuxPackageFormat> _linuxPackageFormat;
 #if WINDOWS
     internal const string DefaultRunRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     internal const string ValueName = "Ungenuity";
@@ -60,12 +58,6 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             : _useLinuxAutostart
                 ? ResolveDefaultLinuxAutostartDirectory()
                 : null;
-        bool isLinux = isLinuxOverride ?? OperatingSystem.IsLinux();
-        _linuxPackageFormat = new Lazy<LinuxPackageFormat>(() =>
-            LinuxPackageUpdater.DetectPackageFormat(
-                AppContext.BaseDirectory,
-                isLinux,
-                RuntimeInformation.OSArchitecture));
 #if WINDOWS
         _runRegistrySubKey = string.IsNullOrWhiteSpace(runRegistrySubKeyOverride)
             ? DefaultRunRegistrySubKey
@@ -220,16 +212,6 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             }
         });
     }
-
-    public bool UsesInProcessPackageInstaller => _linuxPackageFormat.Value != LinuxPackageFormat.None;
-
-    public PlatformUpdatePackageSpec? GetManagedUpdatePackageSpec() =>
-        LinuxPackageUpdater.GetPackageSpec(_linuxPackageFormat.Value);
-
-    public Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
-        string packagePath,
-        CancellationToken cancellationToken = default) =>
-        LinuxPackageUpdater.InstallPackageAsync(packagePath, _linuxPackageFormat.Value, cancellationToken);
 
     public void RequestShowMainWindow() => _onShowMainWindow?.Invoke();
 
