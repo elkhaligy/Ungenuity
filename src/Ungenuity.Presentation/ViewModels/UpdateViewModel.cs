@@ -54,6 +54,8 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
 
     public Action<string, string, bool>? StatusReporter { get; set; }
 
+    internal Func<string, bool>? LinuxExecutableExists { get; init; }
+
     public string CurrentVersionDisplay => _updateService.CurrentVersion.ToDisplayTag();
 
     public bool IsInstalledBuild => _updateService.InstallKind == AppInstallKind.Installed;
@@ -135,6 +137,7 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         {
             UpdateDownloadPhase.VerifyingChecksum => "Verifying SHA-256 checksum...",
             UpdateDownloadPhase.LaunchingInstaller => "Verified. Launching installer...",
+            UpdateDownloadPhase.InstallingUpdate => "Verified. Installing update...",
             _ when progress.TotalBytes is > 0 => string.Create(
                 CultureInfo.InvariantCulture,
                 $"Downloading {normalizedTag}... {(int)Math.Round(Math.Clamp(progress.Percent ?? 0.0, 0.0, 100.0), MidpointRounding.AwayFromZero)}% ({progress.BytesReceived / BytesPerMegabyte:0.0} / {progress.TotalBytes.Value / BytesPerMegabyte:0.0} MB)"),
@@ -160,6 +163,7 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         {
             UpdateDownloadPhase.VerifyingChecksum => "Verifying...",
             UpdateDownloadPhase.LaunchingInstaller => "Launching...",
+            UpdateDownloadPhase.InstallingUpdate => "Installing...",
             _ when hasKnownTotalBytes => string.Create(
                 CultureInfo.InvariantCulture,
                 $"Downloading... {(int)Math.Round(Math.Clamp(progressPercent, 0.0, 100.0), MidpointRounding.AwayFromZero)}%"),
@@ -404,6 +408,13 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (_updateService.LinuxPackageFormat != LinuxPackageFormat.None)
+        {
+            await ApplyLinuxPackageUpdateAsync(downloadResult.InstallerPath, _updateService.LinuxPackageFormat)
+                .ConfigureAwait(false);
+            return;
+        }
+
         await _dispatcher.InvokeAsync(() =>
         {
             ActiveDownloadPhase = UpdateDownloadPhase.LaunchingInstaller;
@@ -432,6 +443,102 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
                 StatusText = launchError;
                 StatusReporter?.Invoke("Update Launch Canceled", launchError, true);
             }).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ApplyLinuxPackageUpdateAsync(string packagePath, LinuxPackageFormat packageFormat)
+    {
+        if (!GitHubUpdateService.TryBuildLinuxInstallCommand(
+                packagePath,
+                packageFormat,
+                out string? command,
+                out IReadOnlyList<string>? arguments,
+                LinuxExecutableExists))
+        {
+            const string missingHelperError = "Could not locate pkexec or a supported Linux package manager. You can download the update from GitHub.";
+            await _dispatcher.InvokeAsync(() =>
+            {
+                ResetDownloadStateOnUi();
+                StatusText = missingHelperError;
+                StatusReporter?.Invoke("Update Failed", missingHelperError, true);
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        await _dispatcher.InvokeAsync(() =>
+        {
+            ActiveDownloadPhase = UpdateDownloadPhase.InstallingUpdate;
+            IsDownloadIndeterminate = true;
+            StatusText = UpdateBannerSummary;
+        }).ConfigureAwait(false);
+
+        UpdateInstallResult installResult;
+        try
+        {
+            installResult = await _platformShell
+                .RunElevatedProcessAsync(command, arguments, _disposeCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            installResult = new UpdateInstallResult(Succeeded: false, ErrorMessage: ex.Message);
+        }
+
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (installResult.Succeeded)
+        {
+            TryDeleteTempPackage(packagePath);
+            await _dispatcher.InvokeAsync(() =>
+            {
+                StatusText = UpdateBannerSummary;
+                _platformShell.RequestRelaunchApplication();
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        if (installResult.WasCanceled)
+        {
+            const string cancelError = "Update installation was canceled. You can retry or download from GitHub.";
+            await _dispatcher.InvokeAsync(() =>
+            {
+                ResetDownloadStateOnUi();
+                StatusText = cancelError;
+                StatusReporter?.Invoke("Update Canceled", cancelError, true);
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        string failureMessage = string.IsNullOrWhiteSpace(installResult.ErrorMessage)
+            ? "Package installation failed. You can retry or download from GitHub."
+            : installResult.ErrorMessage;
+        await _dispatcher.InvokeAsync(() =>
+        {
+            ResetDownloadStateOnUi();
+            StatusText = failureMessage;
+            StatusReporter?.Invoke("Update Failed", failureMessage, true);
+        }).ConfigureAwait(false);
+    }
+
+    private static void TryDeleteTempPackage(string packagePath)
+    {
+        try
+        {
+            if (File.Exists(packagePath))
+            {
+                File.Delete(packagePath);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of installed temporary package.
         }
     }
 

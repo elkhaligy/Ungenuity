@@ -8,6 +8,8 @@ public interface IUpdateService
 
     AppInstallKind InstallKind { get; }
 
+    LinuxPackageFormat LinuxPackageFormat => LinuxPackageFormat.None;
+
     Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken cancellationToken = default);
 
     Task<UpdateDownloadResult> DownloadAndVerifyInstallerAsync(

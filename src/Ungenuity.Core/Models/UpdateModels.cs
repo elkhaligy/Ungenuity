@@ -6,6 +6,14 @@ public enum AppInstallKind
     Installed,
 }
 
+public enum LinuxPackageFormat
+{
+    None,
+    Deb,
+    Rpm,
+    ArchPkg,
+}
+
 public enum UpdateCheckStatus
 {
     Idle,
@@ -36,6 +44,7 @@ public enum UpdateDownloadPhase
     Downloading,
     VerifyingChecksum,
     LaunchingInstaller,
+    InstallingUpdate,
 }
 
 public sealed record UpdateDownloadProgress(
@@ -55,4 +64,9 @@ public sealed record UpdateDownloadProgress(
 public sealed record UpdateDownloadResult(
     bool Succeeded,
     string? InstallerPath = null,
+    string? ErrorMessage = null);
+
+public sealed record UpdateInstallResult(
+    bool Succeeded,
+    bool WasCanceled = false,
     string? ErrorMessage = null);

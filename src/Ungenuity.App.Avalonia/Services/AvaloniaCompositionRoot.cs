@@ -32,7 +32,8 @@ public static class AvaloniaCompositionRoot
         Action? requestShowWindow = null,
         Action? requestExitApplication = null,
         bool forceFallbackPlatform = false,
-        string? fallbackProfileStorePath = null) =>
+        string? fallbackProfileStorePath = null,
+        Action? requestRelaunchApplication = null) =>
         BuildServiceProviderCore(
             hidTraceEnabled,
             topLevelProvider,
@@ -40,7 +41,8 @@ public static class AvaloniaCompositionRoot
             requestExitApplication,
             forceFallbackPlatform,
             fallbackProfileStorePath,
-            isLinuxOverride: null);
+            isLinuxOverride: null,
+            requestRelaunchApplication: requestRelaunchApplication);
 
     internal static ServiceProvider BuildServiceProviderCore(
         bool hidTraceEnabled = false,
@@ -49,7 +51,8 @@ public static class AvaloniaCompositionRoot
         Action? requestExitApplication = null,
         bool forceFallbackPlatform = false,
         string? fallbackProfileStorePath = null,
-        bool? isLinuxOverride = null)
+        bool? isLinuxOverride = null,
+        Action? requestRelaunchApplication = null)
     {
         var services = new ServiceCollection();
         Func<TopLevel?> resolvedTopLevelProvider = topLevelProvider ?? (static () => null);
@@ -112,7 +115,8 @@ public static class AvaloniaCompositionRoot
             requestShowWindow,
             requestExitApplication,
             enableStartupIntegration: enableStartupIntegration,
-            isLinuxOverride: isLinuxOverride));
+            isLinuxOverride: isLinuxOverride,
+            onRelaunchApplication: requestRelaunchApplication));
         services.AddSingleton<IProfileApplierService>(sp => new ProfileApplierService(
             sp.GetRequiredService<IDspConfigWriter>(),
             sp.GetRequiredService<ISpatialAudioService>(),

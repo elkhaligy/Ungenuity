@@ -1,3 +1,5 @@
+using Ungenuity.Core.Models;
+
 namespace Ungenuity.Presentation.Services;
 
 public interface IPlatformShellService
@@ -20,6 +22,14 @@ public interface IPlatformShellService
 
     bool TryLaunchProcess(string filePath, string arguments) => false;
 
+    Task<UpdateInstallResult> RunElevatedProcessAsync(
+        string filePath,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(new UpdateInstallResult(
+            Succeeded: false,
+            ErrorMessage: "Elevated package installation is not supported on this platform."));
+
     void RequestShowMainWindow()
     {
     }
@@ -27,4 +37,6 @@ public interface IPlatformShellService
     void RequestExitApplication()
     {
     }
+
+    void RequestRelaunchApplication() => RequestExitApplication();
 }
