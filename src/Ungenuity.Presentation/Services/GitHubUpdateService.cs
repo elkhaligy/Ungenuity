@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net.Http.Headers;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Ungenuity.Core.Interfaces;
@@ -11,8 +10,8 @@ using Ungenuity.Core.Models;
 namespace Ungenuity.Presentation.Services;
 
 /// <summary>
-/// Queries GitHub Releases for newer Ungenuity versions and downloads/verifies Windows installers
-/// and Linux packages (.deb, .rpm, .pkg.tar.zst) via SHA-256.
+/// Queries GitHub Releases for newer Ungenuity versions and downloads/verifies platform
+/// installers or packages via SHA-256.
 /// </summary>
 public sealed class GitHubUpdateService : IUpdateService, IDisposable
 {
@@ -24,26 +23,26 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
     private static readonly TimeSpan DefaultCheckTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan DefaultDownloadTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan ProgressReportInterval = TimeSpan.FromMilliseconds(100);
-    private static readonly TimeSpan PackageQueryTimeout = TimeSpan.FromSeconds(2);
 
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly string _latestReleaseUrl;
     private readonly string _tempDownloadDirectory;
     private readonly TimeSpan _checkTimeout;
-    private readonly bool _isWindows;
+    private readonly PlatformUpdatePackageSpec? _managedPackageSpec;
     private bool _disposed;
 
     public GitHubUpdateService(
         SemVerVersion? currentVersionOverride = null,
-        string? appDirectoryOverride = null)
+        string? appDirectoryOverride = null,
+        PlatformUpdatePackageSpec? managedPackageSpec = null)
         : this(
             httpClient: new HttpClient { Timeout = Timeout.InfiniteTimeSpan },
             ownsHttpClient: true,
             currentVersion: currentVersionOverride ?? ResolveCurrentVersion(),
             appDirectory: appDirectoryOverride ?? AppContext.BaseDirectory,
             isWindows: OperatingSystem.IsWindows(),
-            linuxPackageFormatOverride: null,
+            managedPackageSpec: managedPackageSpec,
             tempDownloadDirectory: null,
             latestReleaseUrl: null,
             checkTimeout: null)
@@ -58,14 +57,14 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
         string? tempDownloadDirectory = null,
         string? latestReleaseUrl = null,
         TimeSpan? checkTimeout = null,
-        LinuxPackageFormat? linuxPackageFormatOverride = null)
+        PlatformUpdatePackageSpec? managedPackageSpec = null)
         : this(
             httpClient: new HttpClient(httpHandler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan },
             ownsHttpClient: true,
             currentVersion: currentVersion,
             appDirectory: appDirectory,
             isWindows: isWindows,
-            linuxPackageFormatOverride: linuxPackageFormatOverride,
+            managedPackageSpec: managedPackageSpec,
             tempDownloadDirectory: tempDownloadDirectory,
             latestReleaseUrl: latestReleaseUrl,
             checkTimeout: checkTimeout)
@@ -78,21 +77,18 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
         SemVerVersion currentVersion,
         string appDirectory,
         bool isWindows,
-        LinuxPackageFormat? linuxPackageFormatOverride,
+        PlatformUpdatePackageSpec? managedPackageSpec,
         string? tempDownloadDirectory,
         string? latestReleaseUrl,
         TimeSpan? checkTimeout)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _ownsHttpClient = ownsHttpClient;
-        _isWindows = isWindows;
+        _managedPackageSpec = managedPackageSpec;
         CurrentVersion = currentVersion ?? throw new ArgumentNullException(nameof(currentVersion));
-        LinuxPackageFormat = isWindows
-            ? LinuxPackageFormat.None
-            : linuxPackageFormatOverride ?? DetectLinuxPackageFormat(appDirectory, isLinux: OperatingSystem.IsLinux(), RuntimeInformation.OSArchitecture);
-        InstallKind = isWindows
-            ? DetectInstallKind(appDirectory, isWindows: true)
-            : (LinuxPackageFormat != LinuxPackageFormat.None ? AppInstallKind.Installed : AppInstallKind.Portable);
+        InstallKind = managedPackageSpec is not null
+            ? AppInstallKind.Installed
+            : DetectInstallKind(appDirectory, isWindows);
         _latestReleaseUrl = string.IsNullOrWhiteSpace(latestReleaseUrl)
             ? DefaultLatestReleaseUrl
             : latestReleaseUrl.Trim();
@@ -106,24 +102,11 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
 
     public AppInstallKind InstallKind { get; }
 
-    public LinuxPackageFormat LinuxPackageFormat { get; }
-
     public static AppInstallKind DetectInstallKind(string? appDirectory, bool isWindows)
     {
-        if (string.IsNullOrWhiteSpace(appDirectory))
+        if (!isWindows || string.IsNullOrWhiteSpace(appDirectory))
         {
             return AppInstallKind.Portable;
-        }
-
-        if (!isWindows)
-        {
-            LinuxPackageFormat format = DetectLinuxPackageFormat(
-                appDirectory,
-                isLinux: OperatingSystem.IsLinux(),
-                RuntimeInformation.OSArchitecture);
-            return format != LinuxPackageFormat.None
-                ? AppInstallKind.Installed
-                : AppInstallKind.Portable;
         }
 
         try
@@ -135,139 +118,6 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return AppInstallKind.Portable;
-        }
-    }
-
-    public static LinuxPackageFormat DetectLinuxPackageFormat(
-        string? appDirectory,
-        bool isLinux,
-        Architecture architecture,
-        Func<string, bool>? executableExists = null,
-        Func<string, IReadOnlyList<string>, (int ExitCode, string Output)>? processProbe = null)
-    {
-        if (!isLinux || architecture != Architecture.X64 || string.IsNullOrWhiteSpace(appDirectory))
-        {
-            return LinuxPackageFormat.None;
-        }
-
-        Func<string, bool> hasExecutable = executableExists ?? IsExecutableAvailableOnPath;
-        if (!hasExecutable("pkexec"))
-        {
-            return LinuxPackageFormat.None;
-        }
-
-        string probeTarget = ResolveLinuxProbeTarget(appDirectory);
-        Func<string, IReadOnlyList<string>, (int ExitCode, string Output)> runProbe = processProbe ?? RunQuickProbe;
-
-        if (hasExecutable("dpkg-query") &&
-            (hasExecutable("apt-get") || hasExecutable("dpkg")) &&
-            IsOwnedByUngenuityPackage(runProbe("dpkg-query", ["-S", probeTarget])))
-        {
-            return LinuxPackageFormat.Deb;
-        }
-
-        if (hasExecutable("rpm") &&
-            IsOwnedByUngenuityPackage(runProbe("rpm", ["-qf", probeTarget])))
-        {
-            return LinuxPackageFormat.Rpm;
-        }
-
-        if (hasExecutable("pacman") &&
-            IsOwnedByUngenuityPackage(runProbe("pacman", ["-Qo", probeTarget])))
-        {
-            return LinuxPackageFormat.ArchPkg;
-        }
-
-        return LinuxPackageFormat.None;
-    }
-
-    public static bool TryBuildLinuxInstallCommand(
-        string packagePath,
-        LinuxPackageFormat packageFormat,
-        [NotNullWhen(true)] out string? fileName,
-        [NotNullWhen(true)] out IReadOnlyList<string>? arguments,
-        Func<string, bool>? executableExists = null)
-    {
-        fileName = null;
-        arguments = null;
-
-        if (string.IsNullOrWhiteSpace(packagePath) || packageFormat == LinuxPackageFormat.None)
-        {
-            return false;
-        }
-
-        Func<string, bool> hasExecutable = executableExists ?? IsExecutableAvailableOnPath;
-        if (!hasExecutable("pkexec"))
-        {
-            return false;
-        }
-
-        string fullPath = Path.GetFullPath(packagePath.Trim());
-        switch (packageFormat)
-        {
-            case LinuxPackageFormat.Deb:
-                if (hasExecutable("apt-get"))
-                {
-                    fileName = "pkexec";
-                    arguments =
-                    [
-                        "apt-get",
-                        "install",
-                        "-y",
-                        "-o",
-                        "Dpkg::Options::=--force-confdef",
-                        "-o",
-                        "Dpkg::Options::=--force-confold",
-                        fullPath,
-                    ];
-                    return true;
-                }
-
-                if (hasExecutable("dpkg"))
-                {
-                    fileName = "pkexec";
-                    arguments = ["dpkg", "-i", fullPath];
-                    return true;
-                }
-
-                return false;
-
-            case LinuxPackageFormat.Rpm:
-                if (hasExecutable("dnf"))
-                {
-                    fileName = "pkexec";
-                    arguments = ["dnf", "install", "-y", fullPath];
-                    return true;
-                }
-
-                if (hasExecutable("zypper"))
-                {
-                    fileName = "pkexec";
-                    arguments = ["zypper", "--non-interactive", "install", "--allow-unsigned-rpm", fullPath];
-                    return true;
-                }
-
-                if (hasExecutable("rpm"))
-                {
-                    fileName = "pkexec";
-                    arguments = ["rpm", "-Uvh", fullPath];
-                    return true;
-                }
-
-                return false;
-
-            case LinuxPackageFormat.ArchPkg:
-                if (hasExecutable("pacman"))
-                {
-                    fileName = "pkexec";
-                    arguments = ["pacman", "-U", "--noconfirm", fullPath];
-                    return true;
-                }
-
-                return false;
-
-            default:
-                return false;
         }
     }
 
@@ -621,7 +471,7 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
                     continue;
                 }
 
-                if (IsExactPlatformAsset(name, releaseVersion, _isWindows, LinuxPackageFormat))
+                if (IsExactPlatformAsset(name, releaseVersion, _managedPackageSpec))
                 {
                     installerUrl = downloadUrl;
                     installerFileName = name;
@@ -629,7 +479,7 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
                 }
                 else if (!matchedExactAsset &&
                          installerUrl is null &&
-                         IsFallbackPlatformAsset(name, _isWindows, LinuxPackageFormat))
+                         IsFallbackPlatformAsset(name, _managedPackageSpec))
                 {
                     installerUrl = downloadUrl;
                     installerFileName = name;
@@ -682,145 +532,25 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
     private static bool IsExactPlatformAsset(
         string assetName,
         SemVerVersion releaseVersion,
-        bool isWindows,
-        LinuxPackageFormat linuxPackageFormat)
+        PlatformUpdatePackageSpec? managedPackageSpec)
     {
         string ver = releaseVersion.ToNormalizedString();
-        if (isWindows)
-        {
-            return string.Equals(assetName, $"Ungenuity-Setup-v{ver}-win-x64.exe", StringComparison.OrdinalIgnoreCase);
-        }
+        string expectedName = managedPackageSpec is not null
+            ? managedPackageSpec.ExactFileNameTemplate.Replace("{version}", ver, StringComparison.Ordinal)
+            : $"Ungenuity-Setup-v{ver}-win-x64.exe";
 
-        return linuxPackageFormat switch
-        {
-            LinuxPackageFormat.Deb => string.Equals(assetName, $"ungenuity_{ver}_amd64.deb", StringComparison.OrdinalIgnoreCase),
-            LinuxPackageFormat.Rpm => string.Equals(assetName, $"ungenuity-{ver}-1.x86_64.rpm", StringComparison.OrdinalIgnoreCase),
-            LinuxPackageFormat.ArchPkg => string.Equals(assetName, $"ungenuity-{ver}-1-x86_64.pkg.tar.zst", StringComparison.OrdinalIgnoreCase),
-            _ => false,
-        };
+        return string.Equals(assetName, expectedName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsFallbackPlatformAsset(
         string assetName,
-        bool isWindows,
-        LinuxPackageFormat linuxPackageFormat)
+        PlatformUpdatePackageSpec? managedPackageSpec)
     {
-        if (isWindows)
-        {
-            return assetName.StartsWith("Ungenuity-Setup-", StringComparison.OrdinalIgnoreCase) &&
-                   assetName.EndsWith("-win-x64.exe", StringComparison.OrdinalIgnoreCase);
-        }
+        string prefix = managedPackageSpec?.FallbackPrefix ?? "Ungenuity-Setup-";
+        string suffix = managedPackageSpec?.FallbackSuffix ?? "-win-x64.exe";
 
-        return linuxPackageFormat switch
-        {
-            LinuxPackageFormat.Deb =>
-                assetName.StartsWith("ungenuity", StringComparison.OrdinalIgnoreCase) &&
-                assetName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase),
-            LinuxPackageFormat.Rpm =>
-                assetName.StartsWith("ungenuity", StringComparison.OrdinalIgnoreCase) &&
-                assetName.EndsWith(".x86_64.rpm", StringComparison.OrdinalIgnoreCase),
-            LinuxPackageFormat.ArchPkg =>
-                assetName.StartsWith("ungenuity", StringComparison.OrdinalIgnoreCase) &&
-                assetName.EndsWith("-x86_64.pkg.tar.zst", StringComparison.OrdinalIgnoreCase),
-            _ => false,
-        };
-    }
-
-    private static string ResolveLinuxProbeTarget(string appDirectory)
-    {
-        string trimmed = appDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            return appDirectory;
-        }
-
-        string binaryCandidate = Path.Combine(trimmed, "Ungenuity");
-        return File.Exists(binaryCandidate) ? binaryCandidate : trimmed;
-    }
-
-    private static bool IsOwnedByUngenuityPackage((int ExitCode, string Output) probeResult) =>
-        probeResult.ExitCode == 0 &&
-        !string.IsNullOrWhiteSpace(probeResult.Output) &&
-        probeResult.Output.Contains("ungenuity", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsExecutableAvailableOnPath(string executableName)
-    {
-        if (string.IsNullOrWhiteSpace(executableName))
-        {
-            return false;
-        }
-
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(pathEnv))
-        {
-            return false;
-        }
-
-        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            try
-            {
-                string candidate = Path.Combine(dir, executableName);
-                if (File.Exists(candidate))
-                {
-                    return true;
-                }
-            }
-            catch
-            {
-                // Ignore malformed PATH entries.
-            }
-        }
-
-        return false;
-    }
-
-    private static (int ExitCode, string Output) RunQuickProbe(string fileName, IReadOnlyList<string> arguments)
-    {
-        try
-        {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
-
-            foreach (string arg in arguments)
-            {
-                startInfo.ArgumentList.Add(arg);
-            }
-
-            using Process? process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return (-1, string.Empty);
-            }
-
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
-            if (!process.WaitForExit((int)PackageQueryTimeout.TotalMilliseconds))
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    // Ignore kill race.
-                }
-
-                return (-1, string.Empty);
-            }
-
-            string output = stdoutTask.Wait(TimeSpan.FromMilliseconds(250)) ? stdoutTask.Result : string.Empty;
-            return (process.ExitCode, output);
-        }
-        catch
-        {
-            return (-1, string.Empty);
-        }
+        return assetName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+               assetName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void TryEnsureWorldReadableDirectoryOnUnix(string directoryPath)

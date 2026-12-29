@@ -22,13 +22,16 @@ public interface IPlatformShellService
 
     bool TryLaunchProcess(string filePath, string arguments) => false;
 
-    Task<UpdateInstallResult> RunElevatedProcessAsync(
-        string filePath,
-        IReadOnlyList<string> arguments,
+    bool UsesInProcessPackageInstaller => false;
+
+    PlatformUpdatePackageSpec? GetManagedUpdatePackageSpec() => null;
+
+    Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
+        string packagePath,
         CancellationToken cancellationToken = default) =>
         Task.FromResult(new UpdateInstallResult(
             Succeeded: false,
-            ErrorMessage: "Elevated package installation is not supported on this platform."));
+            ErrorMessage: "In-app package installation is not supported on this platform."));
 
     void RequestShowMainWindow()
     {

@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
-using CpuArchitecture = System.Runtime.InteropServices.Architecture;
 using Ungenuity.Core.Interfaces;
 using Ungenuity.Core.Models;
 using Ungenuity.Presentation.Services;
@@ -397,139 +396,21 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         Assert.Equal("SHA-256 checksum verification failed.", failVm.StatusText);
     }
 
-    [Fact]
-    public void DetectLinuxPackageFormat_DetectsDebRpmArchAndRejectsUnownedOrUnsupported()
-    {
-        Assert.Equal(
-            LinuxPackageFormat.Deb,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: true,
-                CpuArchitecture.X64,
-                executableExists: exe => exe is "pkexec" or "dpkg-query" or "apt-get",
-                processProbe: (exe, _) => exe == "dpkg-query" ? (0, "ungenuity: /usr/lib/ungenuity/Ungenuity") : (1, string.Empty)));
-
-        Assert.Equal(
-            LinuxPackageFormat.Rpm,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: true,
-                CpuArchitecture.X64,
-                executableExists: exe => exe is "pkexec" or "rpm",
-                processProbe: (exe, _) => exe == "rpm" ? (0, "ungenuity-3.0.0-1.x86_64") : (1, string.Empty)));
-
-        Assert.Equal(
-            LinuxPackageFormat.ArchPkg,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: true,
-                CpuArchitecture.X64,
-                executableExists: exe => exe is "pkexec" or "pacman",
-                processProbe: (exe, _) => exe == "pacman" ? (0, "/usr/lib/ungenuity is owned by ungenuity 3.0.0-1") : (1, string.Empty)));
-
-        // Unowned / dev directory -> None
-        Assert.Equal(
-            LinuxPackageFormat.None,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/home/dev/Ungenuity/bin/Debug",
-                isLinux: true,
-                CpuArchitecture.X64,
-                executableExists: _ => true,
-                processProbe: (_, _) => (1, "not owned")));
-
-        // Missing pkexec -> None
-        Assert.Equal(
-            LinuxPackageFormat.None,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: true,
-                CpuArchitecture.X64,
-                executableExists: exe => exe != "pkexec",
-                processProbe: (_, _) => (0, "ungenuity: /usr/lib/ungenuity")));
-
-        // Non-x64 or non-Linux -> None
-        Assert.Equal(
-            LinuxPackageFormat.None,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: true,
-                CpuArchitecture.Arm64,
-                executableExists: _ => true,
-                processProbe: (_, _) => (0, "ungenuity: /usr/lib/ungenuity")));
-
-        Assert.Equal(
-            LinuxPackageFormat.None,
-            GitHubUpdateService.DetectLinuxPackageFormat(
-                "/usr/lib/ungenuity",
-                isLinux: false,
-                CpuArchitecture.X64,
-                executableExists: _ => true,
-                processProbe: (_, _) => (0, "ungenuity: /usr/lib/ungenuity")));
-    }
-
-    [Fact]
-    public void TryBuildLinuxInstallCommand_SelectsExpectedPackageManagerWithPkexec()
-    {
-        string pkgPath = Path.Combine(_tempDir, "ungenuity_3.1.0_amd64.deb");
-
-        Assert.True(GitHubUpdateService.TryBuildLinuxInstallCommand(
-            pkgPath,
-            LinuxPackageFormat.Deb,
-            out string? debCmd,
-            out IReadOnlyList<string>? debArgs,
-            executableExists: exe => exe is "pkexec" or "apt-get"));
-        Assert.Equal("pkexec", debCmd);
-        Assert.Equal("apt-get", debArgs![0]);
-        Assert.Equal(Path.GetFullPath(pkgPath), debArgs[^1]);
-
-        Assert.True(GitHubUpdateService.TryBuildLinuxInstallCommand(
-            pkgPath,
-            LinuxPackageFormat.Deb,
-            out string? dpkgCmd,
-            out IReadOnlyList<string>? dpkgArgs,
-            executableExists: exe => exe is "pkexec" or "dpkg"));
-        Assert.Equal("pkexec", dpkgCmd);
-        Assert.Equal(["dpkg", "-i", Path.GetFullPath(pkgPath)], dpkgArgs);
-
-        Assert.True(GitHubUpdateService.TryBuildLinuxInstallCommand(
-            pkgPath,
-            LinuxPackageFormat.Rpm,
-            out string? rpmCmd,
-            out IReadOnlyList<string>? rpmArgs,
-            executableExists: exe => exe is "pkexec" or "dnf"));
-        Assert.Equal("pkexec", rpmCmd);
-        Assert.Equal(["dnf", "install", "-y", Path.GetFullPath(pkgPath)], rpmArgs);
-
-        Assert.True(GitHubUpdateService.TryBuildLinuxInstallCommand(
-            pkgPath,
-            LinuxPackageFormat.ArchPkg,
-            out string? archCmd,
-            out IReadOnlyList<string>? archArgs,
-            executableExists: exe => exe is "pkexec" or "pacman"));
-        Assert.Equal("pkexec", archCmd);
-        Assert.Equal(["pacman", "-U", "--noconfirm", Path.GetFullPath(pkgPath)], archArgs);
-
-        Assert.False(GitHubUpdateService.TryBuildLinuxInstallCommand(
-            pkgPath,
-            LinuxPackageFormat.Deb,
-            out _,
-            out _,
-            executableExists: exe => exe != "pkexec"));
-    }
-
     [Theory]
-    [InlineData(LinuxPackageFormat.Deb, "ungenuity_3.1.0_amd64.deb")]
-    [InlineData(LinuxPackageFormat.Rpm, "ungenuity-3.1.0-1.x86_64.rpm")]
-    [InlineData(LinuxPackageFormat.ArchPkg, "ungenuity-3.1.0-1-x86_64.pkg.tar.zst")]
-    public async Task CheckForUpdatesAsync_LinuxPackageFormat_SelectsMatchingLinuxAsset(
-        LinuxPackageFormat packageFormat,
+    [InlineData("ungenuity_{version}_amd64.deb", "ungenuity", "_amd64.deb", "ungenuity_3.1.0_amd64.deb")]
+    [InlineData("ungenuity-{version}-1.x86_64.rpm", "ungenuity", ".x86_64.rpm", "ungenuity-3.1.0-1.x86_64.rpm")]
+    [InlineData("ungenuity-{version}-1-x86_64.pkg.tar.zst", "ungenuity", "-x86_64.pkg.tar.zst", "ungenuity-3.1.0-1-x86_64.pkg.tar.zst")]
+    public async Task CheckForUpdatesAsync_ManagedPackageSpec_SelectsMatchingAsset(
+        string exactTemplate,
+        string fallbackPrefix,
+        string fallbackSuffix,
         string expectedAssetName)
     {
         string releaseJson = """
         {
           "tag_name": "v3.1.0",
           "name": "Ungenuity v3.1.0",
-          "body": "Linux release",
+          "body": "Cross-platform release",
           "html_url": "https://github.com/omarafifi-1/Ungenuity/releases/tag/v3.1.0",
           "draft": false,
           "assets": [
@@ -562,15 +443,15 @@ public sealed class GitHubUpdateServiceTests : IDisposable
             Content = new StringContent(releaseJson, Encoding.UTF8, "application/json"),
         });
 
+        var spec = new PlatformUpdatePackageSpec(exactTemplate, fallbackPrefix, fallbackSuffix);
         using var service = new GitHubUpdateService(
             handler,
             new SemVerVersion(3, 0, 0),
             _tempDir,
             isWindows: false,
-            linuxPackageFormatOverride: packageFormat);
+            managedPackageSpec: spec);
 
         Assert.Equal(AppInstallKind.Installed, service.InstallKind);
-        Assert.Equal(packageFormat, service.LinuxPackageFormat);
 
         UpdateCheckResult result = await service.CheckForUpdatesAsync();
         Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
@@ -581,11 +462,11 @@ public sealed class GitHubUpdateServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task UpdateViewModel_LinuxInstalledBuild_RunsPkexecAndRelaunches_AndHandlesCancelOrError()
+    public async Task UpdateViewModel_InProcessPackageInstaller_InstallsAndRelaunches_AndHandlesCancelOrError()
     {
-        string debPath = Path.Combine(_tempDir, "ungenuity_3.1.0_amd64.deb");
+        string pkgPath = Path.Combine(_tempDir, "ungenuity_3.1.0_amd64.deb");
         Directory.CreateDirectory(_tempDir);
-        File.WriteAllText(debPath, "fake-deb");
+        File.WriteAllText(pkgPath, "fake-package");
 
         var release = new UpdateReleaseInfo(
             TagName: "v3.1.0",
@@ -597,42 +478,34 @@ public sealed class GitHubUpdateServiceTests : IDisposable
             InstallerFileName: "ungenuity_3.1.0_amd64.deb",
             ChecksumsDownloadUrl: "https://example.test/SHA256SUMS.txt");
 
-        var settingsStore = new JsonAppSettingsStore(Path.Combine(_tempDir, "linux-settings.json"));
+        var settingsStore = new JsonAppSettingsStore(Path.Combine(_tempDir, "managed-settings.json"));
         var shell = new RecordingShell
         {
-            ElevatedInstallResult = new UpdateInstallResult(Succeeded: true),
+            UsesInProcessPackageInstaller = true,
+            PackageInstallResult = new UpdateInstallResult(Succeeded: true),
         };
-        var updateService = new FakeUpdateService(
-            AppInstallKind.Installed,
-            release,
-            debPath,
-            linuxPackageFormat: LinuxPackageFormat.Deb);
+        var updateService = new FakeUpdateService(AppInstallKind.Installed, release, pkgPath);
 
-        using var vm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan)
-        {
-            LinuxExecutableExists = exe => exe is "pkexec" or "apt-get",
-        };
+        using var vm = new UpdateViewModel(updateService, settingsStore, shell, new SyncDispatcher(), Timeout.InfiniteTimeSpan);
 
         await vm.CheckForUpdatesAsync();
         Assert.Equal("Download & Install", vm.PrimaryUpdateActionLabel);
 
         await vm.ApplyUpdateCommand.ExecuteAsync(null);
-        Assert.NotNull(shell.LastElevatedCommand);
-        Assert.Equal("pkexec", shell.LastElevatedCommand.Value.FilePath);
-        Assert.Equal("apt-get", shell.LastElevatedCommand.Value.Arguments[0]);
+        Assert.Equal(pkgPath, shell.LastInstalledPackagePath);
         Assert.True(shell.RelaunchRequested);
         Assert.False(shell.ExitRequested);
-        Assert.False(File.Exists(debPath));
+        Assert.False(File.Exists(pkgPath));
 
-        // Canceled pkexec prompt resets UI and surfaces status notice
+        // Canceled prompt resets UI and surfaces status notice
         var canceledShell = new RecordingShell
         {
-            ElevatedInstallResult = new UpdateInstallResult(Succeeded: false, WasCanceled: true, ErrorMessage: "Authentication was canceled or denied."),
+            UsesInProcessPackageInstaller = true,
+            PackageInstallResult = new UpdateInstallResult(Succeeded: false, WasCanceled: true, ErrorMessage: "Authentication was canceled or denied."),
         };
         string? reportedTitle = null;
         using var cancelVm = new UpdateViewModel(updateService, settingsStore, canceledShell, new SyncDispatcher(), Timeout.InfiniteTimeSpan)
         {
-            LinuxExecutableExists = exe => exe is "pkexec" or "apt-get",
             StatusReporter = (title, _, _) => reportedTitle = title,
         };
 
@@ -642,16 +515,16 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         Assert.False(canceledShell.RelaunchRequested);
         Assert.Equal("Update Canceled", reportedTitle);
 
-        // Failed package manager resets UI and reports error
+        // Failed install resets UI and reports error
         var failedShell = new RecordingShell
         {
-            ElevatedInstallResult = new UpdateInstallResult(Succeeded: false, ErrorMessage: "dpkg dependency error"),
+            UsesInProcessPackageInstaller = true,
+            PackageInstallResult = new UpdateInstallResult(Succeeded: false, ErrorMessage: "dpkg dependency error"),
         };
         string? failTitle = null;
         string? failMessage = null;
         using var failVm = new UpdateViewModel(updateService, settingsStore, failedShell, new SyncDispatcher(), Timeout.InfiniteTimeSpan)
         {
-            LinuxExecutableExists = exe => exe is "pkexec" or "apt-get",
             StatusReporter = (title, msg, _) =>
             {
                 failTitle = title;
@@ -683,12 +556,10 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         UpdateReleaseInfo release,
         string? installerPath,
         IReadOnlyList<UpdateDownloadProgress>? progressSequence = null,
-        UpdateDownloadResult? downloadResultOverride = null,
-        LinuxPackageFormat linuxPackageFormat = LinuxPackageFormat.None) : IUpdateService
+        UpdateDownloadResult? downloadResultOverride = null) : IUpdateService
     {
         public SemVerVersion CurrentVersion => new(2, 1, 0);
         public AppInstallKind InstallKind => installKind;
-        public LinuxPackageFormat LinuxPackageFormat => linuxPackageFormat;
         public Task<UpdateCheckResult> CheckForUpdatesAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, release));
         public Task<UpdateDownloadResult> DownloadAndVerifyInstallerAsync(
@@ -710,8 +581,9 @@ public sealed class GitHubUpdateServiceTests : IDisposable
     {
         public string? LastOpenedUrl { get; private set; }
         public (string FilePath, string Arguments)? LastLaunchedProcess { get; private set; }
-        public (string FilePath, IReadOnlyList<string> Arguments)? LastElevatedCommand { get; private set; }
-        public UpdateInstallResult ElevatedInstallResult { get; set; } = new(Succeeded: true);
+        public string? LastInstalledPackagePath { get; private set; }
+        public bool UsesInProcessPackageInstaller { get; set; }
+        public UpdateInstallResult PackageInstallResult { get; set; } = new(Succeeded: true);
         public bool ExitRequested { get; private set; }
         public bool RelaunchRequested { get; private set; }
         public bool SupportsLaunchOnStartup => false;
@@ -719,13 +591,12 @@ public sealed class GitHubUpdateServiceTests : IDisposable
         public void SetLaunchOnStartupEnabled(bool enabled) { }
         public bool TryOpenUrl(string url) { LastOpenedUrl = url; return true; }
         public bool TryLaunchProcess(string filePath, string arguments) { LastLaunchedProcess = (filePath, arguments); return true; }
-        public Task<UpdateInstallResult> RunElevatedProcessAsync(
-            string filePath,
-            IReadOnlyList<string> arguments,
+        public Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
+            string packagePath,
             CancellationToken cancellationToken = default)
         {
-            LastElevatedCommand = (filePath, arguments);
-            return Task.FromResult(ElevatedInstallResult);
+            LastInstalledPackagePath = packagePath;
+            return Task.FromResult(PackageInstallResult);
         }
         public void RequestExitApplication() => ExitRequested = true;
         public void RequestRelaunchApplication() => RelaunchRequested = true;

@@ -102,9 +102,10 @@ public static class AvaloniaCompositionRoot
 
             return new JsonAppSettingsStore(settingsPath);
         });
-        services.AddSingleton<IUpdateService>(_ => forceFallbackPlatform
+        services.AddSingleton<IUpdateService>(sp => forceFallbackPlatform
             ? new NoOpUpdateService(GitHubUpdateService.ResolveCurrentVersion())
-            : new GitHubUpdateService());
+            : new GitHubUpdateService(
+                managedPackageSpec: sp.GetRequiredService<IPlatformShellService>().GetManagedUpdatePackageSpec()));
 
         // Platform-agnostic Avalonia UI adapters & shared Presentation services/ViewModels
         services.AddSingleton<IUiDispatcher, AvaloniaUiDispatcher>();

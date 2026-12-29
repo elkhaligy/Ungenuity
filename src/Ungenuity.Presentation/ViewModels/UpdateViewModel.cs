@@ -54,8 +54,6 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
 
     public Action<string, string, bool>? StatusReporter { get; set; }
 
-    internal Func<string, bool>? LinuxExecutableExists { get; init; }
-
     public string CurrentVersionDisplay => _updateService.CurrentVersion.ToDisplayTag();
 
     public bool IsInstalledBuild => _updateService.InstallKind == AppInstallKind.Installed;
@@ -408,10 +406,9 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (_updateService.LinuxPackageFormat != LinuxPackageFormat.None)
+        if (_platformShell.UsesInProcessPackageInstaller)
         {
-            await ApplyLinuxPackageUpdateAsync(downloadResult.InstallerPath, _updateService.LinuxPackageFormat)
-                .ConfigureAwait(false);
+            await ApplyManagedPackageUpdateAsync(downloadResult.InstallerPath).ConfigureAwait(false);
             return;
         }
 
@@ -446,25 +443,8 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task ApplyLinuxPackageUpdateAsync(string packagePath, LinuxPackageFormat packageFormat)
+    private async Task ApplyManagedPackageUpdateAsync(string packagePath)
     {
-        if (!GitHubUpdateService.TryBuildLinuxInstallCommand(
-                packagePath,
-                packageFormat,
-                out string? command,
-                out IReadOnlyList<string>? arguments,
-                LinuxExecutableExists))
-        {
-            const string missingHelperError = "Could not locate pkexec or a supported Linux package manager. You can download the update from GitHub.";
-            await _dispatcher.InvokeAsync(() =>
-            {
-                ResetDownloadStateOnUi();
-                StatusText = missingHelperError;
-                StatusReporter?.Invoke("Update Failed", missingHelperError, true);
-            }).ConfigureAwait(false);
-            return;
-        }
-
         await _dispatcher.InvokeAsync(() =>
         {
             ActiveDownloadPhase = UpdateDownloadPhase.InstallingUpdate;
@@ -476,7 +456,7 @@ public sealed partial class UpdateViewModel : ObservableObject, IDisposable
         try
         {
             installResult = await _platformShell
-                .RunElevatedProcessAsync(command, arguments, _disposeCts.Token)
+                .InstallVerifiedUpdatePackageAsync(packagePath, _disposeCts.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)

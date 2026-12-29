@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input.Platform;
@@ -27,6 +28,7 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
     private readonly string _executablePath;
     private readonly bool _useLinuxAutostart;
     private readonly string? _linuxAutostartDirectory;
+    private readonly Lazy<LinuxPackageFormat> _linuxPackageFormat;
 #if WINDOWS
     internal const string DefaultRunRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     internal const string ValueName = "Ungenuity";
@@ -58,6 +60,12 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
             : _useLinuxAutostart
                 ? ResolveDefaultLinuxAutostartDirectory()
                 : null;
+        bool isLinux = isLinuxOverride ?? OperatingSystem.IsLinux();
+        _linuxPackageFormat = new Lazy<LinuxPackageFormat>(() =>
+            LinuxPackageUpdater.DetectPackageFormat(
+                AppContext.BaseDirectory,
+                isLinux,
+                RuntimeInformation.OSArchitecture));
 #if WINDOWS
         _runRegistrySubKey = string.IsNullOrWhiteSpace(runRegistrySubKeyOverride)
             ? DefaultRunRegistrySubKey
@@ -213,6 +221,16 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
         });
     }
 
+    public bool UsesInProcessPackageInstaller => _linuxPackageFormat.Value != LinuxPackageFormat.None;
+
+    public PlatformUpdatePackageSpec? GetManagedUpdatePackageSpec() =>
+        LinuxPackageUpdater.GetPackageSpec(_linuxPackageFormat.Value);
+
+    public Task<UpdateInstallResult> InstallVerifiedUpdatePackageAsync(
+        string packagePath,
+        CancellationToken cancellationToken = default) =>
+        LinuxPackageUpdater.InstallPackageAsync(packagePath, _linuxPackageFormat.Value, cancellationToken);
+
     public void RequestShowMainWindow() => _onShowMainWindow?.Invoke();
 
     public void RequestExitApplication() => _onExitApplication?.Invoke();
@@ -227,121 +245,6 @@ public sealed class AvaloniaPlatformShellService : IPlatformShellService
         {
             _onExitApplication?.Invoke();
         }
-    }
-
-    public async Task<UpdateInstallResult> RunElevatedProcessAsync(
-        string filePath,
-        IReadOnlyList<string> arguments,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
-        {
-            return new UpdateInstallResult(Succeeded: false, ErrorMessage: "Installer executable path is empty.");
-        }
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = filePath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-
-        if (arguments is not null)
-        {
-            foreach (string arg in arguments)
-            {
-                startInfo.ArgumentList.Add(arg);
-            }
-        }
-
-        try
-        {
-            using Process? process = Process.Start(startInfo);
-            if (process is null)
-            {
-                return new UpdateInstallResult(Succeeded: false, ErrorMessage: $"Failed to start '{filePath}'.");
-            }
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromMinutes(5));
-
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
-
-            try
-            {
-                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    // Best-effort cleanup on timeout.
-                }
-
-                return new UpdateInstallResult(
-                    Succeeded: false,
-                    ErrorMessage: "Package installation timed out after 5 minutes.");
-            }
-
-            string stderr = string.Empty;
-            string stdout = string.Empty;
-            try
-            {
-                stderr = await stderrTask.ConfigureAwait(false);
-                stdout = await stdoutTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore stream read errors after process exit.
-            }
-
-            if (process.ExitCode == 0)
-            {
-                return new UpdateInstallResult(Succeeded: true);
-            }
-
-            bool isPkexec = string.Equals(Path.GetFileName(filePath), "pkexec", StringComparison.OrdinalIgnoreCase);
-            if (isPkexec && process.ExitCode is 126 or 127)
-            {
-                return new UpdateInstallResult(
-                    Succeeded: false,
-                    WasCanceled: true,
-                    ErrorMessage: "Authentication was canceled or denied.");
-            }
-
-            string detail = ExtractLastNonEmptyLine(stderr) ?? ExtractLastNonEmptyLine(stdout) ?? $"Process exited with code {process.ExitCode}.";
-            return new UpdateInstallResult(
-                Succeeded: false,
-                ErrorMessage: $"Package installation failed: {detail}");
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
-        {
-            return new UpdateInstallResult(
-                Succeeded: false,
-                ErrorMessage: $"Unable to launch '{filePath}': {ex.Message}");
-        }
-    }
-
-    private static string? ExtractLastNonEmptyLine(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return null;
-        }
-
-        string[] lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return lines.Length > 0 ? lines[^1] : null;
     }
 
     public bool TryLaunchExternalFile(string filePath)

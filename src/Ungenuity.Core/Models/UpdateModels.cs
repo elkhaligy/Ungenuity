@@ -6,14 +6,6 @@ public enum AppInstallKind
     Installed,
 }
 
-public enum LinuxPackageFormat
-{
-    None,
-    Deb,
-    Rpm,
-    ArchPkg,
-}
-
 public enum UpdateCheckStatus
 {
     Idle,
@@ -70,3 +62,8 @@ public sealed record UpdateInstallResult(
     bool Succeeded,
     bool WasCanceled = false,
     string? ErrorMessage = null);
+
+public sealed record PlatformUpdatePackageSpec(
+    string ExactFileNameTemplate,
+    string FallbackPrefix,
+    string FallbackSuffix);
