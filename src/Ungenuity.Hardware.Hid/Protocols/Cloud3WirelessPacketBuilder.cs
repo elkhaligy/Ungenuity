@@ -1,7 +1,7 @@
 namespace Ungenuity.Hardware.Hid.Protocols;
 
 /// <summary>
-/// Stateless builder and parser for the HyperX Cloud III Wireless (VID 0x03F0, PID 0x05B7 / 0x0C9D)
+/// Stateless builder and parser for the HyperX Cloud III Wireless (VID 0x03F0, PID 0x05B7 / 0x0C9D / 0x0FCC)
 /// HID Interrupt Report 0x66 protocol on Usage Page 0xFF13, Usage 0x0001.
 /// Protocol attribution (MIT): HyperHeadset (cloud_iii_wireless.rs) and HyperXWM (TrayApp.cs).
 /// </summary>
@@ -10,8 +10,9 @@ public static class Cloud3WirelessPacketBuilder
     public const ushort VendorId = 0x03F0;
     public const ushort ProductIdPrimary = 0x05B7;
     public const ushort ProductIdSecondary = 0x0C9D;
+    public const ushort ProductIdTertiary = 0x0FCC;
 
-    public static IReadOnlyList<ushort> ProductIds { get; } = [ProductIdPrimary, ProductIdSecondary];
+    public static IReadOnlyList<ushort> ProductIds { get; } = [ProductIdPrimary, ProductIdSecondary, ProductIdTertiary];
 
     public const ushort TargetUsagePage = 0xFF13;
     public const ushort TargetUsage = 0x0001;

@@ -273,6 +273,20 @@ public sealed partial class SpatialAudioViewModel : ObservableObject
 
         if (!result.Succeeded)
         {
+            if (result.VerifiedActiveMode is { } actualMode && SelectedMode != actualMode)
+            {
+                _suppressChangeNotification = true;
+                try
+                {
+                    SelectedMode = actualMode;
+                    NotifyModeFlags();
+                }
+                finally
+                {
+                    _suppressChangeNotification = false;
+                }
+            }
+
             HasStatusMessage = true;
             IsStatusError = true;
             StatusTitle = $"Spatial Audio Warning ({FormatModeName(result.RequestedMode)})";

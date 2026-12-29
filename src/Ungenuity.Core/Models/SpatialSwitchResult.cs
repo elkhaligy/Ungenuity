@@ -5,4 +5,5 @@ public sealed record SpatialSwitchResult(
     SpatialMode RequestedMode,
     string? ExecutablePath = null,
     int? ExitCode = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    SpatialMode? VerifiedActiveMode = null);

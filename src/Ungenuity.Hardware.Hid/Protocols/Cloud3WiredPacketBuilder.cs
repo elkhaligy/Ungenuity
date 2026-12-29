@@ -1,13 +1,18 @@
 namespace Ungenuity.Hardware.Hid.Protocols;
 
 /// <summary>
-/// Stateless builder and parser for the HyperX Cloud III Wired (VID 0x03F0, PID 0x089D)
+/// Stateless builder and parser for the HyperX Cloud III Wired (VID 0x03F0, PID 0x089D / 0x03CC / 0x0ACE)
 /// 62-byte HID Feature Report 0x20 protocol on Usage Page 0x01C0, Usage 0x0001.
 /// </summary>
 public static class Cloud3WiredPacketBuilder
 {
     public const ushort VendorId = 0x03F0;
     public const ushort ProductId = 0x089D;
+    public const ushort ProductIdRev2026 = 0x03CC;
+    public const ushort ProductIdRevAlt = 0x0ACE;
+
+    public static IReadOnlyList<ushort> ProductIds { get; } = [ProductId, ProductIdRev2026, ProductIdRevAlt];
+
     public const ushort TargetUsagePage = 0x01C0;
     public const ushort TargetUsage = 0x0001;
 

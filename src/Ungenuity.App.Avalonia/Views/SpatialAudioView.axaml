@@ -75,20 +75,39 @@
             </Grid>
           </Border>
 
-          <!-- Conditional Switch Result Status Strip -->
+          <!-- Conditional Switch Result Status Strip (Error/Warning vs Info) -->
           <Border Background="{DynamicResource BgCardElevated}"
                   BorderBrush="{DynamicResource BorderSubtle}"
                   BorderThickness="1"
                   CornerRadius="{DynamicResource RadiusControl}"
                   Padding="14,10"
                   IsVisible="{Binding SpatialAudio.HasStatusMessage}">
-            <StackPanel Spacing="2">
-              <TextBlock Classes="label-text"
-                         Text="{Binding SpatialAudio.StatusTitle}" />
-              <TextBlock Classes="secondary-text"
-                         TextWrapping="Wrap"
-                         Text="{Binding SpatialAudio.StatusMessage}" />
-            </StackPanel>
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+              <Path Grid.Column="0"
+                    Width="16"
+                    Height="16"
+                    Stretch="Uniform"
+                    VerticalAlignment="Top"
+                    Margin="0,2,0,0"
+                    Stroke="{DynamicResource StatusWarning}"
+                    StrokeThickness="1.7"
+                    StrokeLineCap="Round"
+                    StrokeJoin="Round"
+                    Data="{DynamicResource IconWarning}"
+                    IsVisible="{Binding SpatialAudio.IsStatusError}" />
+              <StackPanel Grid.Column="1" Spacing="2">
+                <TextBlock Classes="label-text"
+                           IsVisible="{Binding !SpatialAudio.IsStatusError}"
+                           Text="{Binding SpatialAudio.StatusTitle}" />
+                <TextBlock Classes="label-text"
+                           Foreground="{DynamicResource StatusWarning}"
+                           IsVisible="{Binding SpatialAudio.IsStatusError}"
+                           Text="{Binding SpatialAudio.StatusTitle}" />
+                <TextBlock Classes="secondary-text"
+                           TextWrapping="Wrap"
+                           Text="{Binding SpatialAudio.StatusMessage}" />
+              </StackPanel>
+            </Grid>
           </Border>
         </StackPanel>
       </controls:CardContainer>

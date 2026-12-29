@@ -136,8 +136,10 @@ public sealed class CoreModelsTests
         Assert.Equal("Microphone HyperX Cloud III", HeadsetAudioTarget.Cloud3Wired.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud III\Device\Headphones\Render", HeadsetAudioTarget.Cloud3Wired.SpatialDeviceId);
         Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wired.VendorId);
-        Assert.Equal([0x089D], HeadsetAudioTarget.Cloud3Wired.ProductIds);
+        Assert.Equal([0x089D, 0x03CC, 0x0ACE], HeadsetAudioTarget.Cloud3Wired.ProductIds);
         Assert.True(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x089D));
+        Assert.True(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x03CC));
+        Assert.True(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x0ACE));
         Assert.False(HeadsetAudioTarget.Cloud3Wired.MatchesUsbDevice(0x03F0, 0x05B7));
 
         Assert.Equal("HyperX Cloud III Wireless", HeadsetAudioTarget.Cloud3Wireless.EndpointNameToken);
@@ -145,9 +147,10 @@ public sealed class CoreModelsTests
         Assert.Equal("Microphone HyperX Cloud III Wireless", HeadsetAudioTarget.Cloud3Wireless.CaptureApoDeviceScope);
         Assert.Equal(@"HyperX Cloud III Wireless\Device\Headphones\Render", HeadsetAudioTarget.Cloud3Wireless.SpatialDeviceId);
         Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wireless.VendorId);
-        Assert.Equal([0x05B7, 0x0C9D], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
+        Assert.Equal([0x05B7, 0x0C9D, 0x0FCC], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
         Assert.True(HeadsetAudioTarget.Cloud3Wireless.MatchesUsbDevice(0x03F0, 0x05B7));
         Assert.True(HeadsetAudioTarget.Cloud3Wireless.MatchesUsbDevice(0x03F0, 0x0C9D));
+        Assert.True(HeadsetAudioTarget.Cloud3Wireless.MatchesUsbDevice(0x03F0, 0x0FCC));
 
         Assert.Equal("HyperX Cloud III S Wireless", HeadsetAudioTarget.Cloud3SWireless.EndpointNameToken);
         Assert.Equal("Speakers HyperX Cloud III S Wireless", HeadsetAudioTarget.Cloud3SWireless.PlaybackApoDeviceScope);

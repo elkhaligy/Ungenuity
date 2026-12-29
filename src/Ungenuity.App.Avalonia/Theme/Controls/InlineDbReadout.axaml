@@ -1,0 +1,78 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:controls="using:Ungenuity.App.Avalonia.Controls">
+
+  <ControlTheme x:Key="{x:Type controls:InlineDbReadout}" TargetType="controls:InlineDbReadout">
+    <Setter Property="MinWidth" Value="54" />
+    <Setter Property="MinHeight" Value="22" />
+    <Setter Property="FontFamily" Value="{DynamicResource FontMono}" />
+    <Setter Property="FontFeatures" Value="+tnum" />
+    <Setter Property="FontSize" Value="{DynamicResource FontSizeMicro}" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Grid>
+          <Border Name="PART_DisplayBorder"
+                  Background="Transparent"
+                  BorderBrush="Transparent"
+                  BorderThickness="1"
+                  CornerRadius="5"
+                  Padding="4,1"
+                  MinHeight="22">
+            <TextBlock Name="PART_DisplayText"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Text="{TemplateBinding DisplayText}"
+                       FontFamily="{TemplateBinding FontFamily}"
+                       FontFeatures="{TemplateBinding FontFeatures}"
+                       FontSize="{TemplateBinding FontSize}"
+                       FontWeight="{TemplateBinding FontWeight}"
+                       Foreground="{TemplateBinding Foreground}" />
+          </Border>
+          <TextBox Name="PART_EditBox"
+                   IsVisible="False"
+                   MinHeight="22"
+                   Height="22"
+                   Padding="2,0"
+                   FontFamily="{TemplateBinding FontFamily}"
+                   FontFeatures="{TemplateBinding FontFeatures}"
+                   FontSize="{TemplateBinding FontSize}"
+                   FontWeight="SemiBold"
+                   TextAlignment="Center"
+                   HorizontalContentAlignment="Center"
+                   VerticalContentAlignment="Center"
+                   CornerRadius="5" />
+        </Grid>
+      </ControlTemplate>
+    </Setter>
+
+    <Style Selector="^:accent">
+      <Setter Property="Foreground" Value="{DynamicResource AccentPrimary}" />
+      <Setter Property="FontSize" Value="{DynamicResource FontSizeBody}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="^:pointerover /template/ Border#PART_DisplayBorder">
+      <Setter Property="Background" Value="{DynamicResource BgCardElevated}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtleHover}" />
+    </Style>
+
+    <Style Selector="^:editing /template/ Border#PART_DisplayBorder">
+      <Setter Property="IsVisible" Value="False" />
+    </Style>
+
+    <Style Selector="^:editing /template/ TextBox#PART_EditBox">
+      <Setter Property="IsVisible" Value="True" />
+    </Style>
+
+    <Style Selector="^:disabled">
+      <Setter Property="Opacity" Value="0.55" />
+      <Setter Property="Cursor" Value="Arrow" />
+    </Style>
+  </ControlTheme>
+
+</ResourceDictionary>

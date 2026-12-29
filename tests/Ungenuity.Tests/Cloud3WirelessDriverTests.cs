@@ -434,11 +434,84 @@ public sealed class Cloud3WirelessDriverTests
         Assert.True(Volatile.Read(ref postWakeChargingQueries) >= 1, "Expected wake refresh to re-query charging status.");
     }
 
+    [Fact]
+    public async Task TertiaryPid0x0FCC_ConnectsAndUsesIdenticalProtocol()
+    {
+        var stream = new FakeInterruptStream(maxIn: 62, maxOut: 62)
+        {
+            CustomDevicePath = @"\\?\hid#vid_03f0&pid_0fcc&col01#fake",
+        };
+        stream.OnWriteAction = frame =>
+        {
+            switch (frame[1])
+            {
+                case Cloud3WirelessPacketBuilder.CommandGetWirelessStatus:
+                    stream.EnqueueInputReport([0x66, 0x82, 0x01]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetBattery:
+                    stream.EnqueueInputReport([0x66, 0x89, 0x01, 0x00, 91]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetCharging:
+                    stream.EnqueueInputReport([0x66, 0x8A, 0x00]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetMicMute:
+                    stream.EnqueueInputReport([0x66, 0x86, 0x00]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetSidetoneToggle:
+                    stream.EnqueueInputReport([0x66, 0x84, 0x01]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetSidetoneVolume:
+                    stream.EnqueueInputReport([0x66, 0x88, 0x02]);
+                    break;
+                case Cloud3WirelessPacketBuilder.CommandGetAutoPowerOff:
+                    stream.EnqueueInputReport([0x66, 0x85, 10]);
+                    break;
+            }
+        };
+
+        var transport = new FakeInterruptTransport
+        {
+            CurrentStream = stream,
+            IsPresent = true,
+            MatchProductId = Cloud3WirelessPacketBuilder.ProductIdTertiary,
+        };
+        await using var driver = new Cloud3WirelessDriver(
+            transport,
+            preferredProductId: Cloud3WirelessPacketBuilder.ProductIdTertiary,
+            queryTimeout: TimeSpan.FromSeconds(2),
+            fallbackPollInterval: Timeout.InfiniteTimeSpan,
+            sidetoneReadbackDelay: TimeSpan.Zero);
+
+        await driver.ConnectAsync();
+        Assert.True(driver.IsConnected);
+        Assert.Equal((ushort?)0x0FCC, driver.ProductId);
+        Assert.Equal(91, await driver.GetBatteryPercentAsync());
+        Assert.True(await driver.GetSidetoneEnabledAsync());
+        Assert.Equal(40, await driver.GetSidetoneLevelAsync());
+        Assert.Equal(10, await driver.GetAutoPowerOffMinutesAsync());
+    }
+
+    [Fact]
+    public async Task ConnectAsync_WhenNotFound_ErrorMessageListsAllSupportedWirelessPids()
+    {
+        var transport = new FakeInterruptTransport { IsPresent = false };
+        await using var driver = new Cloud3WirelessDriver(
+            transport,
+            queryTimeout: TimeSpan.FromMilliseconds(50),
+            fallbackPollInterval: Timeout.InfiniteTimeSpan);
+
+        IOException ex = await Assert.ThrowsAsync<IOException>(() => driver.ConnectAsync());
+        Assert.Contains("0x05B7", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("0x0C9D", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("0x0FCC", ex.Message, StringComparison.Ordinal);
+    }
+
     private sealed class FakeInterruptTransport : IHidInterruptTransport
     {
         public event EventHandler? DevicesChanged;
         public FakeInterruptStream? CurrentStream { get; set; }
         public bool IsPresent { get; set; }
+        public ushort? MatchProductId { get; set; }
 
         public bool TryOpenInterruptStream(
             ushort vendorId,
@@ -450,7 +523,8 @@ public sealed class Cloud3WirelessDriverTests
             byte? requiredReportId,
             [NotNullWhen(true)] out IHidInterruptStream? stream)
         {
-            if (IsPresent && CurrentStream is not null)
+            if (IsPresent && CurrentStream is not null &&
+                (!MatchProductId.HasValue || MatchProductId.Value == productId))
             {
                 stream = CurrentStream;
                 return true;
@@ -469,7 +543,8 @@ public sealed class Cloud3WirelessDriverTests
             int minimumOutputReportLength,
             byte? requiredReportId,
             string? devicePath = null) =>
-            IsPresent && CurrentStream is not null;
+            IsPresent && CurrentStream is not null &&
+            (!MatchProductId.HasValue || MatchProductId.Value == productId);
 
         public void RaiseDevicesChanged() => DevicesChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -479,7 +554,8 @@ public sealed class Cloud3WirelessDriverTests
         private readonly BlockingCollection<Func<byte[], int>> _readQueue = new();
         private bool _disposed;
 
-        public string DevicePath => @"\\?\hid#vid_03f0&pid_05b7&col01#fake";
+        public string? CustomDevicePath { get; set; }
+        public string DevicePath => CustomDevicePath ?? @"\\?\hid#vid_03f0&pid_05b7&col01#fake";
         public int MaxInputReportLength => maxIn;
         public int MaxOutputReportLength => maxOut;
         public Action<byte[]>? OnWriteAction { get; set; }

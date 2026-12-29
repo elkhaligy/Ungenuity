@@ -29,15 +29,15 @@ All 5 supported headsets work on **both Windows and Linux** with native USB HID 
 
 | Model | VID:PID | Since | Native USB HID Controls |
 |---|---|---|---|
-| **HyperX Cloud III Wired** (USB Dongle) | `0x03F0:0x089D` | `v1.0.0` | Sidetone toggle, Sidetone gain (`-60` to `-6 dB`, perceptual curve) |
-| **HyperX Cloud III Wireless** | `0x03F0:0x05B7`, `0x03F0:0x0C9D` | `v1.1.0` | Live battery %, charging state, Standby/Connected detection, Sidetone toggle & gain (`0–5` steps), Auto Power-Off (`Off / 10 / 20 / 30 min`), hardware mic-mute status |
+| **HyperX Cloud III Wired** (USB Dongle) | `0x03F0:0x089D`, `0x03F0:0x03CC`, `0x03F0:0x0ACE` *(experimental)* | `v1.0.0` | Sidetone toggle, Sidetone gain (`-60` to `-6 dB`, perceptual curve) |
+| **HyperX Cloud III Wireless** | `0x03F0:0x05B7`, `0x03F0:0x0C9D`, `0x03F0:0x0FCC` | `v1.1.0` | Live battery %, charging state, Standby/Connected detection, Sidetone toggle & gain (`0–5` steps), Auto Power-Off (`Off / 10 / 20 / 30 min`), hardware mic-mute status |
 | **HyperX Cloud III S Wireless** | `0x03F0:0x06BE`, `0x03F0:0x02CC` | `v1.1.0` | Live battery %, charging state, Standby/Connected detection, Sidetone toggle & gain (`-6` to `+6 dB`), Auto Power-Off (`Off / 10 / 20 / 30 min`), Voice Prompts toggle, hardware mic-mute status, **10-band On-Device Hardware EQ (`±8 dB`)** |
 | **HyperX Cloud Alpha Wireless** | `0x03F0:0x098D` | `v2.2.0` | Live battery % & USB-C charging state, Standby/Connected detection, Sidetone toggle (with wake restore), Auto Power-Off (`10 / 20 / 30 min`), Voice Prompts toggle, hardware mic-mute status, boom-mic attach/detach detection |
 | **HyperX Cloud II Wireless (Kingston)** | `0x0951:0x1718` | `v2.4.0` | Live battery % & charging state, firmware version, Standby/Wake reconnect, interactive Sidetone ON/OFF, Auto Power-Off (`Off / 10 / 20 / 30 min`), live read-only hardware mic-mute & 7.1 Surround status indicators |
 
 **Hardware Notes:**
-- **Cloud III Wired:** The inline mic-mute switch and volume wheel on the 3.5 mm cable are analog and do not emit USB HID events.
-- **Cloud III S Wireless:** Enabling **On-Device Hardware EQ** stores the 10-band curve in headset flash and automatically pauses software playback EQ (Equalizer APO on Windows / PipeWire playback EQ on Linux), leaving Spatial Audio / HeSuVi and Mic DSP active so EQ is never doubled.
+- **Cloud III Wired:** The inline mic-mute switch and volume wheel on the 3.5 mm cable are analog and do not emit USB HID events. The 2026 revision (`0x03CC` / `0x0ACE`) does not include a bundled DTS:X hardware license (while HeSuVi, Windows Sonic, EQ, RNNoise, and personal Microsoft Store DTS Sound Unbound licenses all work).
+- **Cloud III S Wireless:** Enabling **On-Device Hardware EQ** stores the 10-band curve in headset flash and automatically pauses software playback EQ (Equalizer APO on Windows / PipeWire playback EQ on Linux), leaving Spatial Audio / HeSuVi and Mic DSP active so EQ is never doubled. Because preamp isn't supported in Hardware EQ mode, the Preamp control locks without losing your saved Software EQ preamp value, and a one-click **Normalize EQ** button lowers all bands equally so the highest peak sits at `0.0 dB` (`-8.0 dB` limit).
 - **Cloud Alpha Wireless:** Hardware sidetone is toggle-only over USB HID (`ON` / `OFF`, no hardware gain slider) and is automatically re-applied after headset power cycles.
 - **Cloud II Wireless (Kingston `0951:1718`):** Covers the **Kingston `0951:1718`** revision (newer HP `03F0` DTS revisions use a different protocol). Hardware sidetone is binary `ON` / `OFF` over USB HID (no hardware gain slider), while 7.1 Surround and hardware mic mute are live read-only status indicators driven by the earcup buttons.
 
@@ -46,7 +46,7 @@ All 5 supported headsets work on **both Windows and Linux** with native USB HID 
 - **Cross-Platform Audio DSP (Windows & Linux):**
   - **Windows:** Powered by **Equalizer APO**, Core Audio, and SoundVolumeView — completely optional if you only need hardware HID controls, global Mic Mute / Sidetone keybinds, or **On-Device Hardware EQ**. Ungenuity runs cleanly without Equalizer APO installed and only notifies you if you enable Software EQ, Mic DSP, or HeSuVi.
   - **Linux:** Powered natively by **PipeWire + WirePlumber** via standalone managed `pipewire -c` filter-chain processes with live `pw-cli` parameter updates and zero-pause playback handoff — never modifies or restarts your system audio daemon.
-- **10-Band Parametric Equalizer (Windows & Linux):** Interactive frequency curve and vertical sliders (`32 Hz – 16 kHz`), automatic negative preamp headroom to prevent clipping, and persistent **EQ Bypass** across restarts and profile switches.
+- **10-Band Parametric Equalizer (Windows & Linux):** Interactive frequency curve and vertical sliders (`32 Hz – 16 kHz`) with smooth **`0.1 dB` fine-tuning**, click-to-type exact dB values (for bands and software preamp), double-click reset to `0.0 dB`, automatic negative preamp headroom to prevent clipping, and persistent **EQ Bypass** across restarts and profile switches.
 - **Microphone DSP & Live Metering (Windows & Linux):** Master mic gain, **RNNoise** AI noise suppression (VST2 on Windows; bundled `librnnoise_ladspa.so` on Linux), configurable High-Pass rumble filter (`60–160 Hz`), 3-band voice tone EQ, mic preamp, and scoped live peak metering (active only while the Microphone tab is open to keep idle CPU near zero).
 - **Spatial Audio & HeSuVi (Windows & Linux):** On Windows, switch between **Off**, **DTS Headphone:X**, **Windows Sonic**, and **HeSuVi** custom HRTF profiles. On Linux, toggle between **Off** and **HeSuVi** virtual surround via PipeWire convolution (`14-channel` or stereo `.wav` HRIRs). Audio endpoints match by hardware ID so settings survive display-language differences and USB port changes.
 - **Global Custom Keybinds (Windows Only):** Background shortcuts powered by passive Win32 Raw Input (`RIDEV_INPUTSINK`) that work across apps and games without polling overhead. Bind single keys, up to two modifiers + one key (e.g., `Ctrl + Alt + D`), or universal mouse buttons (`Middle Click`, `Mouse4`, `Mouse5`) to **Toggle Mic Mute**, **Push-to-Mute Mic** (hold mode), **Toggle Sidetone**, **Toggle EQ Bypass**, **Toggle RNNoise**, and **Toggle Spatial Audio**. All shortcuts ship unbound by default and include a master/tray pause toggle plus optional synthesized PCM audio confirmation cues. *(Hidden on Linux.)*
@@ -57,7 +57,7 @@ All 5 supported headsets work on **both Windows and Linux** with native USB HID 
 
 ### Windows `x64` (Inno Setup Installer)
 
-1. Download and run **`Ungenuity-Setup-v3.0.0-win-x64.exe`** from the [Releases](../../releases) page.
+1. Download and run **`Ungenuity-Setup-v3.1.0-win-x64.exe`** from the [Releases](../../releases) page.
 2. Follow the setup wizard. It installs a single-file `Ungenuity.exe` and can optionally download and configure the companion Windows audio tools automatically:
    - **Equalizer APO** *(Software EQ & Mic DSP)* — Check your headset's **Playback** and **Microphone** devices when its Device Selector opens, then reboot if prompted.
    - **SoundVolumeView** *(Spatial Audio switching)* — Configured automatically.
@@ -70,15 +70,15 @@ Download the package for your distribution from the [Releases](../../releases) p
 
 - **Debian / Ubuntu / Pop!_OS (`.deb`):**
   ```bash
-  sudo apt install ./ungenuity_3.0.0_amd64.deb
+  sudo apt install ./ungenuity_3.1.0_amd64.deb
   ```
 - **Fedora / Bazzite / RHEL / openSUSE (`.rpm`):**
   ```bash
-  sudo dnf install ./ungenuity-3.0.0-1.x86_64.rpm
+  sudo dnf install ./ungenuity-3.1.0-1.x86_64.rpm
   ```
 - **Arch Linux / CachyOS / EndeavourOS (`.pkg.tar.zst`):**
   ```bash
-  sudo pacman -U ./ungenuity-3.0.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./ungenuity-3.1.0-1-x86_64.pkg.tar.zst
   ```
 
 **Linux package notes:**
@@ -111,7 +111,7 @@ Download the package for your distribution from the [Releases](../../releases) p
 Because Ungenuity is an unsigned independent open-source release, **Windows Defender SmartScreen** may show an *"Unknown publisher"* prompt. You can verify every download against `SHA256SUMS.txt` on the [Releases](../../releases) page:
 
 ```powershell
-Get-FileHash .\Ungenuity-Setup-v3.0.0-win-x64.exe -Algorithm SHA256
+Get-FileHash .\Ungenuity-Setup-v3.1.0-win-x64.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -171,7 +171,7 @@ Versions are managed centrally in `Directory.Build.props` and kept in sync acros
 ```powershell
 # Local Windows x64 build (unit tests, single-file publish, Inno Setup installer, SHA256SUMS.txt)
 # Requires Inno Setup 6.6+ / 7 (ISCC.exe)
-.\scripts\build-release.ps1 -Version 3.0.0
+.\scripts\build-release.ps1 -Version 3.1.0
 ```
 
 <details>

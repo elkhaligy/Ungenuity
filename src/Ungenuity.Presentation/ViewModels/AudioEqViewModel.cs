@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Ungenuity.Core.Interfaces;
@@ -10,15 +9,30 @@ namespace Ungenuity.Presentation.ViewModels;
 
 public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
 {
-    private static readonly TimeSpan DefaultDebounceDelay = TimeSpan.FromMilliseconds(120);
+    public const double SoftwareMinGainDb = -12.0;
+    public const double SoftwareMaxGainDb = 12.0;
+    public const double HardwareEqMinGainDb = -8.0;
+    public const double HardwareEqMaxGainDb = 8.0;
+    public const double PreampMinDb = -12.0;
+    public const double PreampMaxDb = 12.0;
+    public const double FineStepDb = 0.1;
+
+    public const string HardwareEqPreampHintText =
+        "Preamp isn't supported in Hardware EQ mode. Keep bands at or below 0 dB to prevent distortion.";
+
+    private static readonly TimeSpan DefaultSoftwareEqDebounceDelay = TimeSpan.FromMilliseconds(75);
+    private static readonly TimeSpan DefaultHardwareEqIdleCommitDelay = TimeSpan.FromMilliseconds(250);
 
     private readonly IAudioEndpointService _audioEndpointService;
     private readonly IProfileApplierService _profileApplier;
     private readonly IUiDispatcher _dispatcher;
     private readonly TimeSpan _eqDebounceDelay;
+    private readonly TimeSpan _hardwareEqIdleDelay;
     private readonly Lock _debounceGate = new();
 
     private CancellationTokenSource? _eqDebounceCts;
+    private int _activeDragCount;
+    private bool _pendingHardwareEqCommit;
     private string? _playbackEndpointId;
     private bool _suppressEndpointWrites;
     private bool _suppressDspWrites;
@@ -28,17 +42,24 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         IAudioEndpointService audioEndpointService,
         IProfileApplierService profileApplier,
         IUiDispatcher dispatcher,
-        TimeSpan? eqDebounceDelay = null)
+        TimeSpan? eqDebounceDelay = null,
+        TimeSpan? hardwareEqIdleDelay = null)
     {
         _audioEndpointService = audioEndpointService ?? throw new ArgumentNullException(nameof(audioEndpointService));
         _profileApplier = profileApplier ?? throw new ArgumentNullException(nameof(profileApplier));
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-        _eqDebounceDelay = eqDebounceDelay ?? DefaultDebounceDelay;
+        _eqDebounceDelay = eqDebounceDelay ?? DefaultSoftwareEqDebounceDelay;
+        _hardwareEqIdleDelay = hardwareEqIdleDelay
+            ?? (eqDebounceDelay == TimeSpan.Zero ? TimeSpan.Zero : DefaultHardwareEqIdleCommitDelay);
 
         Bands = new ObservableCollection<EqBandViewModel>(
             EqProfile.DefaultBandFrequenciesHz.Select(freq =>
             {
-                var bandVm = new EqBandViewModel(freq);
+                var bandVm = new EqBandViewModel(
+                    freq,
+                    initialGainDb: 0.0,
+                    beginDragCommand: BeginInteractiveDragCommand,
+                    endDragCommand: EndInteractiveDragCommand);
                 bandVm.GainChanged += OnBandGainChanged;
                 return bandVm;
             }));
@@ -48,6 +69,8 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
     }
 
     public ObservableCollection<EqBandViewModel> Bands { get; }
+
+    public event EventHandler? BandsBatchChanged;
 
     public Func<(SpatialMode Mode, string? HeSuViWavPath)>? SpatialContextProvider { get; set; }
 
@@ -80,13 +103,35 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial double EffectivePreampDb { get; set; }
 
+    [ObservableProperty]
+    public partial bool IsHardwareEqModeActive { get; set; }
+
+    [ObservableProperty]
+    public partial string? HardwareEqShiftStatusNote { get; set; }
+
     public bool IsEqActive => !IsEqBypassed;
 
-    public string ManualPreampDisplay =>
-        string.Create(CultureInfo.InvariantCulture, $"{(ManualPreampDb >= 0.0 ? "+" : string.Empty)}{ManualPreampDb:0.0} dB");
+    public bool IsPreampEditable => IsEqActive && !IsHardwareEqModeActive;
 
-    public string EffectivePreampDisplay =>
-        string.Create(CultureInfo.InvariantCulture, $"{(EffectivePreampDb >= 0.0 ? "+" : string.Empty)}{EffectivePreampDb:0.0} dB");
+    public bool ShowShiftPeakToZeroButton => IsHardwareEqModeActive;
+
+    public bool HasPositiveBandPeak => Bands.Any(static b => b.GainDb > 1e-6);
+
+    public bool CanShiftPeakToZero => IsHardwareEqModeActive && IsEqActive && HasPositiveBandPeak;
+
+    public bool HasHardwareEqShiftStatusNote => !string.IsNullOrWhiteSpace(HardwareEqShiftStatusNote);
+
+    public string HardwareEqPreampHint => HardwareEqPreampHintText;
+
+    public double ActiveBandMinGainDb => IsHardwareEqModeActive ? HardwareEqMinGainDb : SoftwareMinGainDb;
+
+    public double ActiveBandMaxGainDb => IsHardwareEqModeActive ? HardwareEqMaxGainDb : SoftwareMaxGainDb;
+
+    public string PreampStatusBadgeText => IsHardwareEqModeActive ? "Locked · HW EQ" : EffectivePreampDisplay;
+
+    public string ManualPreampDisplay => DbValueParser.FormatSignedDb(ManualPreampDb);
+
+    public string EffectivePreampDisplay => DbValueParser.FormatSignedDb(EffectivePreampDb);
 
     public async Task<AudioEndpointInfo?> RefreshPlaybackEndpointAsync(CancellationToken cancellationToken = default)
     {
@@ -183,8 +228,9 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         _suppressDspWrites = true;
         try
         {
-            ManualPreampDb = Math.Clamp(eqProfile.PreampDb, -12.0, 12.0);
+            ManualPreampDb = DbValueParser.NormalizeDb(eqProfile.PreampDb, PreampMinDb, PreampMaxDb);
             IsEqBypassed = isEqBypassed;
+            HardwareEqShiftStatusNote = null;
             var gainsByFrequency = eqProfile.Bands.ToDictionary(b => b.FrequencyHz, b => b.GainDb);
 
             foreach (EqBandViewModel band in Bands)
@@ -206,8 +252,71 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         string name = string.IsNullOrWhiteSpace(profileName) ? "Custom" : profileName.Trim();
         return new EqProfile(
             Name: name,
-            PreampDb: Math.Round(ManualPreampDb, 2),
-            Bands: [.. Bands.Select(b => new EqBand(b.FrequencyHz, Math.Round(b.GainDb, 2)))]);
+            PreampDb: DbValueParser.NormalizeDb(ManualPreampDb, PreampMinDb, PreampMaxDb),
+            Bands:
+            [
+                .. Bands.Select(b => new EqBand(
+                    b.FrequencyHz,
+                    DbValueParser.NormalizeDb(b.GainDb, SoftwareMinGainDb, SoftwareMaxGainDb))),
+            ]);
+    }
+
+    public bool TrySetManualPreampFromText(string? text)
+    {
+        if (!IsPreampEditable)
+        {
+            return false;
+        }
+
+        if (!DbValueParser.TryParse(text, PreampMinDb, PreampMaxDb, out double parsed))
+        {
+            return false;
+        }
+
+        ManualPreampDb = parsed;
+        return true;
+    }
+
+    [RelayCommand]
+    public void BeginInteractiveDrag()
+    {
+        lock (_debounceGate)
+        {
+            _activeDragCount++;
+            if (IsHardwareEqModeActive || (IsHardwareEqActiveProvider?.Invoke() == true))
+            {
+                _eqDebounceCts?.Cancel();
+                _eqDebounceCts?.Dispose();
+                _eqDebounceCts = null;
+            }
+        }
+    }
+
+    [RelayCommand]
+    public void EndInteractiveDrag()
+    {
+        bool shouldCommitNow = false;
+        lock (_debounceGate)
+        {
+            if (_activeDragCount > 0)
+            {
+                _activeDragCount--;
+            }
+
+            if (_activeDragCount == 0 && _pendingHardwareEqCommit)
+            {
+                _pendingHardwareEqCommit = false;
+                shouldCommitNow = true;
+                _eqDebounceCts?.Cancel();
+                _eqDebounceCts?.Dispose();
+                _eqDebounceCts = null;
+            }
+        }
+
+        if (shouldCommitNow && !_disposed)
+        {
+            _ = ApplyPlaybackDspNowAsync();
+        }
     }
 
     [RelayCommand]
@@ -216,16 +325,85 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         IsPlaybackMuted = !IsPlaybackMuted;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsPreampEditable))]
     private void NudgePreampDown()
     {
-        ManualPreampDb = Math.Clamp(Math.Round((ManualPreampDb - 0.5) * 2.0, MidpointRounding.AwayFromZero) / 2.0, -12.0, 12.0);
+        if (!IsPreampEditable)
+        {
+            return;
+        }
+
+        ManualPreampDb = DbValueParser.NormalizeDb(ManualPreampDb - FineStepDb, PreampMinDb, PreampMaxDb);
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(IsPreampEditable))]
     private void NudgePreampUp()
     {
-        ManualPreampDb = Math.Clamp(Math.Round((ManualPreampDb + 0.5) * 2.0, MidpointRounding.AwayFromZero) / 2.0, -12.0, 12.0);
+        if (!IsPreampEditable)
+        {
+            return;
+        }
+
+        ManualPreampDb = DbValueParser.NormalizeDb(ManualPreampDb + FineStepDb, PreampMinDb, PreampMaxDb);
+    }
+
+    [RelayCommand(CanExecute = nameof(CanShiftPeakToZero))]
+    private async Task ShiftPeakToZeroAsync()
+    {
+        if (!IsHardwareEqModeActive || IsEqBypassed || Bands.Count == 0)
+        {
+            return;
+        }
+
+        double peak = Bands.Max(static b => b.GainDb);
+        if (peak <= 1e-9)
+        {
+            return;
+        }
+
+        CancelPendingDebounce();
+
+        _suppressDspWrites = true;
+        try
+        {
+            int clampedCount = 0;
+            foreach (EqBandViewModel band in Bands)
+            {
+                double shifted = Math.Round(band.GainDb - peak, 1, MidpointRounding.AwayFromZero);
+                if (shifted < HardwareEqMinGainDb - 1e-9)
+                {
+                    shifted = HardwareEqMinGainDb;
+                    clampedCount++;
+                }
+                else if (shifted > HardwareEqMaxGainDb)
+                {
+                    shifted = HardwareEqMaxGainDb;
+                }
+
+                if (Math.Abs(shifted) < 1e-9)
+                {
+                    shifted = 0.0;
+                }
+
+                band.SetGainSilently(shifted);
+            }
+
+            HardwareEqShiftStatusNote = clampedCount switch
+            {
+                1 => "Normalized to 0.0 dB (1 band reached the -8.0 dB limit).",
+                > 1 => $"Normalized to 0.0 dB ({clampedCount} bands reached the -8.0 dB limit).",
+                _ => null,
+            };
+
+            UpdateEffectivePreamp();
+        }
+        finally
+        {
+            _suppressDspWrites = false;
+        }
+
+        BandsBatchChanged?.Invoke(this, EventArgs.Empty);
+        await ApplyPlaybackDspNowAsync().ConfigureAwait(false);
     }
 
     [RelayCommand]
@@ -236,8 +414,13 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         _suppressDspWrites = true;
         try
         {
-            ManualPreampDb = 0.0;
+            if (!IsHardwareEqModeActive)
+            {
+                ManualPreampDb = 0.0;
+            }
+
             IsEqBypassed = false;
+            HardwareEqShiftStatusNote = null;
             foreach (EqBandViewModel band in Bands)
             {
                 band.SetGainSilently(0.0);
@@ -250,6 +433,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
             _suppressDspWrites = false;
         }
 
+        BandsBatchChanged?.Invoke(this, EventArgs.Empty);
         await ApplyPlaybackDspNowAsync().ConfigureAwait(false);
     }
 
@@ -291,25 +475,30 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
 
     partial void OnManualPreampDbChanged(double value)
     {
-        double clamped = Math.Clamp(value, -12.0, 12.0);
-        if (Math.Abs(clamped - value) > 1e-6)
+        double normalized = DbValueParser.NormalizeDb(value, PreampMinDb, PreampMaxDb);
+        if (Math.Abs(normalized - value) > 1e-6)
         {
-            ManualPreampDb = clamped;
+            ManualPreampDb = normalized;
             return;
         }
 
         OnPropertyChanged(nameof(ManualPreampDisplay));
         UpdateEffectivePreamp();
 
-        if (!_suppressDspWrites)
+        if (!_suppressDspWrites && !IsHardwareEqModeActive)
         {
-            ScheduleDebouncedPlaybackApply();
+            ScheduleDebouncedPlaybackApply(_eqDebounceDelay);
         }
     }
 
     partial void OnIsEqBypassedChanged(bool value)
     {
         OnPropertyChanged(nameof(IsEqActive));
+        OnPropertyChanged(nameof(IsPreampEditable));
+        OnPropertyChanged(nameof(CanShiftPeakToZero));
+        NudgePreampDownCommand.NotifyCanExecuteChanged();
+        NudgePreampUpCommand.NotifyCanExecuteChanged();
+        ShiftPeakToZeroCommand.NotifyCanExecuteChanged();
         UpdateEffectivePreamp();
 
         if (!_suppressDspWrites)
@@ -319,32 +508,82 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         }
     }
 
+    partial void OnIsHardwareEqModeActiveChanged(bool value)
+    {
+        double minDb = value ? HardwareEqMinGainDb : SoftwareMinGainDb;
+        double maxDb = value ? HardwareEqMaxGainDb : SoftwareMaxGainDb;
+        foreach (EqBandViewModel band in Bands)
+        {
+            band.SetGainRange(minDb, maxDb);
+        }
+
+        HardwareEqShiftStatusNote = null;
+        OnPropertyChanged(nameof(IsPreampEditable));
+        OnPropertyChanged(nameof(ShowShiftPeakToZeroButton));
+        OnPropertyChanged(nameof(CanShiftPeakToZero));
+        OnPropertyChanged(nameof(ActiveBandMinGainDb));
+        OnPropertyChanged(nameof(ActiveBandMaxGainDb));
+        OnPropertyChanged(nameof(PreampStatusBadgeText));
+        NudgePreampDownCommand.NotifyCanExecuteChanged();
+        NudgePreampUpCommand.NotifyCanExecuteChanged();
+        ShiftPeakToZeroCommand.NotifyCanExecuteChanged();
+        UpdateEffectivePreamp();
+    }
+
+    partial void OnHardwareEqShiftStatusNoteChanged(string? value) =>
+        OnPropertyChanged(nameof(HasHardwareEqShiftStatusNote));
+
     private void OnBandGainChanged(object? sender, EventArgs e)
     {
+        HardwareEqShiftStatusNote = null;
         UpdateEffectivePreamp();
 
-        if (!_suppressDspWrites)
+        if (_suppressDspWrites)
         {
-            ScheduleDebouncedPlaybackApply();
+            return;
+        }
+
+        bool hardwareEqActive = IsHardwareEqModeActive || (IsHardwareEqActiveProvider?.Invoke() == true);
+        if (hardwareEqActive)
+        {
+            lock (_debounceGate)
+            {
+                if (_activeDragCount > 0)
+                {
+                    _pendingHardwareEqCommit = true;
+                    return;
+                }
+            }
+
+            ScheduleDebouncedPlaybackApply(_hardwareEqIdleDelay);
+        }
+        else
+        {
+            ScheduleDebouncedPlaybackApply(_eqDebounceDelay);
         }
     }
 
     private void UpdateEffectivePreamp()
     {
-        if (IsEqBypassed)
+        if (IsEqBypassed || IsHardwareEqModeActive)
         {
             EffectivePreampDb = 0.0;
         }
         else
         {
-            double maxPositive = Bands.Count > 0 ? Math.Max(0.0, Bands.Max(b => b.GainDb)) : 0.0;
-            EffectivePreampDb = Math.Round(ManualPreampDb - maxPositive, 2);
+            double maxPositive = Bands.Count > 0 ? Math.Max(0.0, Bands.Max(static b => b.GainDb)) : 0.0;
+            double effective = Math.Round(ManualPreampDb - maxPositive, 1, MidpointRounding.AwayFromZero);
+            EffectivePreampDb = Math.Abs(effective) < 1e-9 ? 0.0 : effective;
         }
 
         OnPropertyChanged(nameof(EffectivePreampDisplay));
+        OnPropertyChanged(nameof(PreampStatusBadgeText));
+        OnPropertyChanged(nameof(HasPositiveBandPeak));
+        OnPropertyChanged(nameof(CanShiftPeakToZero));
+        ShiftPeakToZeroCommand.NotifyCanExecuteChanged();
     }
 
-    private void ScheduleDebouncedPlaybackApply()
+    private void ScheduleDebouncedPlaybackApply(TimeSpan delay)
     {
         if (_disposed)
         {
@@ -360,16 +599,16 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
             cts = _eqDebounceCts;
         }
 
-        _ = DebouncedApplyAsync(cts.Token);
+        _ = DebouncedApplyAsync(delay, cts.Token);
     }
 
-    private async Task DebouncedApplyAsync(CancellationToken cancellationToken)
+    private async Task DebouncedApplyAsync(TimeSpan delay, CancellationToken cancellationToken)
     {
         try
         {
-            if (_eqDebounceDelay > TimeSpan.Zero)
+            if (delay > TimeSpan.Zero)
             {
-                await Task.Delay(_eqDebounceDelay, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }
 
             if (cancellationToken.IsCancellationRequested || _disposed)
@@ -390,7 +629,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
         bool syncHardwareEq = true)
     {
         (SpatialMode spatialMode, string? heSuViWavPath) = SpatialContextProvider?.Invoke() ?? (SpatialMode.Off, null);
-        bool hardwareEqActive = IsHardwareEqActiveProvider?.Invoke() == true;
+        bool hardwareEqActive = IsHardwareEqModeActive || (IsHardwareEqActiveProvider?.Invoke() == true);
         EqProfile activeProfile = ToEqProfile("Active");
 
         DspApplyResult result = await _profileApplier
@@ -459,6 +698,7 @@ public sealed partial class AudioEqViewModel : ObservableObject, IDisposable
             _eqDebounceCts?.Cancel();
             _eqDebounceCts?.Dispose();
             _eqDebounceCts = null;
+            _pendingHardwareEqCommit = false;
         }
     }
 

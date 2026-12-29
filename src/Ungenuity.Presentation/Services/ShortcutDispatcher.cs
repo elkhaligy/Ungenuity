@@ -22,6 +22,7 @@ public sealed class ShortcutDispatcher : IDisposable
     private readonly DeviceDiagnosticsViewModel _deviceDiagnostics;
     private readonly IShortcutAudioCueService _audioCueService;
     private readonly SemaphoreSlim _micMuteGate = new(1, 1);
+    private readonly SemaphoreSlim _spatialToggleGate = new(1, 1);
     private readonly Lock _stateGate = new();
 
     private ShortcutSettings _currentSettings;
@@ -509,48 +510,107 @@ public sealed class ShortcutDispatcher : IDisposable
 
     private async Task ToggleSpatialAudioAsync()
     {
-        SpatialMode targetMode = SpatialMode.Off;
-        await _dispatcher.InvokeAsync(() =>
+        bool gateAcquired = false;
+        try
         {
+            await _spatialToggleGate.WaitAsync().ConfigureAwait(false);
+            gateAcquired = true;
+
+            SpatialMode targetMode = SpatialMode.Off;
+            await _dispatcher.InvokeAsync(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                SpatialMode current = _spatialAudio.SelectedMode;
+                if (current != SpatialMode.Off)
+                {
+                    lock (_stateGate)
+                    {
+                        _lastNonOffSpatialMode = current;
+                    }
+
+                    targetMode = SpatialMode.Off;
+                }
+                else
+                {
+                    IReadOnlyList<SpatialMode> available = _spatialAudio.AvailableModes;
+                    lock (_stateGate)
+                    {
+                        if (_lastNonOffSpatialMode != SpatialMode.Off && available.Contains(_lastNonOffSpatialMode))
+                        {
+                            targetMode = _lastNonOffSpatialMode;
+                        }
+                        else
+                        {
+                            targetMode = available.FirstOrDefault(static m => m != SpatialMode.Off);
+                        }
+                    }
+                }
+            }).ConfigureAwait(false);
+
             if (_disposed)
             {
                 return;
             }
 
-            SpatialMode current = _spatialAudio.SelectedMode;
-            if (current != SpatialMode.Off)
-            {
-                lock (_stateGate)
-                {
-                    _lastNonOffSpatialMode = current;
-                }
+            await ExecuteSelectSpatialModeOnUiThreadAsync(targetMode).ConfigureAwait(false);
 
-                targetMode = SpatialMode.Off;
-            }
-            else
+            SpatialMode resultingMode = SpatialMode.Off;
+            bool canFallbackToSonic = false;
+            await _dispatcher.InvokeAsync(() =>
             {
-                IReadOnlyList<SpatialMode> available = _spatialAudio.AvailableModes;
-                lock (_stateGate)
+                resultingMode = _spatialAudio.SelectedMode;
+                canFallbackToSonic =
+                    targetMode == SpatialMode.DtsHeadphoneX &&
+                    resultingMode == SpatialMode.Off &&
+                    _spatialAudio.AvailableModes.Contains(SpatialMode.WindowsSonic);
+            }).ConfigureAwait(false);
+
+            // If DTS Headphone:X failed post-apply validation, fall back once to Windows Sonic so
+            // the keybind remains responsive without looping on an unlicensed DTS endpoint.
+            if (canFallbackToSonic && !_disposed)
+            {
+                await ExecuteSelectSpatialModeOnUiThreadAsync(SpatialMode.WindowsSonic).ConfigureAwait(false);
+                await _dispatcher.InvokeAsync(() => resultingMode = _spatialAudio.SelectedMode).ConfigureAwait(false);
+                if (resultingMode == SpatialMode.WindowsSonic)
                 {
-                    if (_lastNonOffSpatialMode != SpatialMode.Off && available.Contains(_lastNonOffSpatialMode))
+                    lock (_stateGate)
                     {
-                        targetMode = _lastNonOffSpatialMode;
-                    }
-                    else
-                    {
-                        targetMode = available.FirstOrDefault(static m => m != SpatialMode.Off);
+                        _lastNonOffSpatialMode = SpatialMode.WindowsSonic;
                     }
                 }
+            }
+
+            PlayCueIfEnabled(resultingMode != SpatialMode.Off ? ShortcutCueKind.Activated : ShortcutCueKind.Deactivated);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Dispatcher is already shutting down.
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                _spatialToggleGate.Release();
+            }
+        }
+    }
+
+    private async Task ExecuteSelectSpatialModeOnUiThreadAsync(SpatialMode mode)
+    {
+        Task selectTask = Task.CompletedTask;
+        await _dispatcher.InvokeAsync(() =>
+        {
+            if (!_disposed)
+            {
+                selectTask = _spatialAudio.SelectModeCommand.ExecuteAsync(mode);
             }
         }).ConfigureAwait(false);
 
-        if (_disposed)
-        {
-            return;
-        }
-
-        await _spatialAudio.SelectModeCommand.ExecuteAsync(targetMode).ConfigureAwait(false);
-        PlayCueIfEnabled(targetMode != SpatialMode.Off ? ShortcutCueKind.Activated : ShortcutCueKind.Deactivated);
+        await selectTask.ConfigureAwait(false);
     }
 
     private void PlayCueIfEnabled(ShortcutCueKind cue)
@@ -640,5 +700,6 @@ public sealed class ShortcutDispatcher : IDisposable
         }
 
         _micMuteGate.Dispose();
+        _spatialToggleGate.Dispose();
     }
 }

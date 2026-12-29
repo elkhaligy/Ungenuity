@@ -105,6 +105,25 @@ public sealed class Cloud3SWirelessPacketBuilderTests
         Assert.Equal([0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, 0x09, 0x01, 0x90, 0x01], packets[9][..10]);
     }
 
+    [Theory]
+    [InlineData(0, 1.3, 0x00, 0x82)]   // +130 centi-dB
+    [InlineData(1, -2.7, 0xFE, 0xF2)]  // -270 centi-dB
+    [InlineData(2, 0.1, 0x00, 0x0A)]   // +10 centi-dB
+    [InlineData(3, -0.1, 0xFF, 0xF6)]  // -10 centi-dB
+    [InlineData(4, 7.9, 0x03, 0x16)]   // +790 centi-dB
+    [InlineData(5, -8.0, 0xFC, 0xE0)]  // -800 centi-dB
+    public void BuildSetEqBand_EncodesExactTenthDbCentiDbWithoutIntermediateRounding(
+        int bandIndex,
+        double gainDb,
+        byte expectedHigh,
+        byte expectedLow)
+    {
+        byte[] packet = Cloud3SWirelessPacketBuilder.BuildSetEqBand(bandIndex, gainDb, depop: false);
+        Assert.Equal(
+            [0x0C, 0x02, 0x03, 0x00, 0x00, 0x5F, (byte)bandIndex, expectedHigh, expectedLow, 0x00],
+            packet[..10]);
+    }
+
     [Fact]
     public void Parsers_Treat0xFFAsStandbySentinelAndParse0x0DAnd0x05Notifications()
     {

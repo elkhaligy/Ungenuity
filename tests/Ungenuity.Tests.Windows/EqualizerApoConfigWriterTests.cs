@@ -524,4 +524,44 @@ public sealed class EqualizerApoConfigWriterTests : IDisposable
         Assert.Equal((FileAttributes)0, File.GetAttributes(writer.PlaybackConfigPath) & FileAttributes.ReadOnly);
         Assert.Empty(Directory.GetFiles(writer.ConfigDirectory, "*.tmp"));
     }
+
+    [Fact]
+    public async Task ApplyPlaybackAsync_Formats01DbValuesInvariantlyUnderCommaDecimalLocale()
+    {
+        var writer = new EqualizerApoConfigWriter(_tempRoot);
+        var eqProfile = new EqProfile(
+            Name: "FineTune",
+            PreampDb: -0.6,
+            Bands:
+            [
+                new EqBand(32, 1.3),
+                new EqBand(64, -2.7),
+                new EqBand(125, 0.1),
+                new EqBand(250, -0.1),
+                new EqBand(500, 0.0),
+                new EqBand(1000, 0.4),
+                new EqBand(2000, -1.8),
+                new EqBand(4000, 0.9),
+                new EqBand(8000, -0.3),
+                new EqBand(16000, 0.2),
+            ]);
+
+        CultureInfo originalCulture = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("fr-FR");
+            await writer.ApplyPlaybackAsync(eqProfile, SpatialMode.Off);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+
+        string actual = await File.ReadAllTextAsync(writer.PlaybackConfigPath);
+        Assert.Contains("Preamp: -1.9 dB\r\n", actual, StringComparison.Ordinal);
+        Assert.Contains(
+            "GraphicEQ: 32 1.3; 64 -2.7; 125 0.1; 250 -0.1; 500 0; 1000 0.4; 2000 -1.8; 4000 0.9; 8000 -0.3; 16000 0.2",
+            actual,
+            StringComparison.Ordinal);
+    }
 }

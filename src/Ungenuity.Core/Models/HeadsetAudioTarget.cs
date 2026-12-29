@@ -64,7 +64,7 @@ public sealed record HeadsetAudioTarget(
         CaptureApoDeviceScope: "Microphone HyperX Cloud III",
         SpatialDeviceId: @"HyperX Cloud III\Device\Headphones\Render",
         VendorId: 0x03F0,
-        ProductIds: [0x089D]);
+        ProductIds: [0x089D, 0x03CC, 0x0ACE]);
 
     public static HeadsetAudioTarget Cloud3Wireless { get; } = new(
         EndpointNameToken: "HyperX Cloud III Wireless",
@@ -72,7 +72,7 @@ public sealed record HeadsetAudioTarget(
         CaptureApoDeviceScope: "Microphone HyperX Cloud III Wireless",
         SpatialDeviceId: @"HyperX Cloud III Wireless\Device\Headphones\Render",
         VendorId: 0x03F0,
-        ProductIds: [0x05B7, 0x0C9D]);
+        ProductIds: [0x05B7, 0x0C9D, 0x0FCC]);
 
     public static HeadsetAudioTarget Cloud3SWireless { get; } = new(
         EndpointNameToken: "HyperX Cloud III S Wireless",

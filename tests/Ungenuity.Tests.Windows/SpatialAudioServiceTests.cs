@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using NAudio.CoreAudioApi;
 using Ungenuity.Audio.Windows.Spatial;
 using Ungenuity.Core.Models;
 
@@ -246,17 +247,29 @@ public sealed class SpatialAudioServiceTests
 
         // Live Windows MMDevice ID overrides fallback and passes full ID to SoundVolumeView.exe.
         const string mmDeviceId = "{0.0.0.00000000}.{2b61f443-350a-4a04-869f-c318b3878296}";
-        service.SetResolvedPlaybackEndpoint(new AudioEndpointInfo(
+        var verifiedService = new SpatialAudioService(
+            processRunner: runner,
+            configuredExecutablePath: exePath,
+            deviceId: SpatialAudioService.DefaultDeviceId,
+            appBaseDirectory: null,
+            localAppDataDirectory: null,
+            pathEnvironmentVariable: null,
+            fileExists: _ => true,
+            spatialStateReader: new StubSpatialStateReader(_ => new WindowsSpatialReadback(true, SpatialMode.DtsHeadphoneX, WindowsSpatialStateReader.DtsHeadphoneXFormatGuid)),
+            dtsVerificationTimeout: TimeSpan.Zero,
+            dtsVerificationPollInterval: TimeSpan.Zero);
+        verifiedService.SetAudioTarget(HeadsetAudioTarget.Cloud3SWireless);
+        verifiedService.SetResolvedPlaybackEndpoint(new AudioEndpointInfo(
             mmDeviceId,
             "Gaming Audio (HyperX Cloud III S Wireless)",
             IsDefault: true,
             DeviceInterfaceFriendlyName: "HyperX Cloud III S Wireless"));
-        await service.SetModeAsync(SpatialMode.DtsHeadphoneX);
+        await verifiedService.SetModeAsync(SpatialMode.DtsHeadphoneX);
         Assert.Equal(["/SetSpatial", mmDeviceId, "DTS Headphone:X"], runner.Calls.Last().Arguments);
 
         // Switching target clears stale resolved MMDevice ID.
-        service.SetAudioTarget(HeadsetAudioTarget.Cloud3Wired);
-        Assert.Equal(HeadsetAudioTarget.Cloud3Wired.SpatialDeviceId, service.DeviceId);
+        verifiedService.SetAudioTarget(HeadsetAudioTarget.Cloud3Wired);
+        Assert.Equal(HeadsetAudioTarget.Cloud3Wired.SpatialDeviceId, verifiedService.DeviceId);
     }
 
     [Fact]
@@ -282,6 +295,167 @@ public sealed class SpatialAudioServiceTests
         Assert.True(result.Succeeded);
         var call = Assert.Single(runner.Calls);
         Assert.Equal(["/SetSpatial", mmDeviceId, SpatialAudioService.WindowsSonicFormat], call.Arguments);
+    }
+
+    [Fact]
+    public async Task SetModeAsync_DtsReadbackImmediateSuccess_ReturnsVerifiedSuccess()
+    {
+        string exePath = @"C:\app\Tools\SoundVolumeView.exe";
+        var runner = new FakeProcessRunner(_ => new ProcessExecutionResult(0, string.Empty, string.Empty));
+        var reader = new StubSpatialStateReader(_ =>
+            new WindowsSpatialReadback(true, SpatialMode.DtsHeadphoneX, WindowsSpatialStateReader.DtsHeadphoneXFormatGuid));
+        var service = CreateServiceWithReader(runner, exePath, reader);
+
+        SpatialSwitchResult result = await service.SetModeAsync(SpatialMode.DtsHeadphoneX);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, result.RequestedMode);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, result.VerifiedActiveMode);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Null(result.ErrorMessage);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, await service.GetActiveModeAsync());
+    }
+
+    [Fact]
+    public async Task SetModeAsync_DtsReadbackDelayedActivation_PollsUntilDtsBecomesActive()
+    {
+        string exePath = @"C:\app\Tools\SoundVolumeView.exe";
+        var runner = new FakeProcessRunner(_ => new ProcessExecutionResult(0, string.Empty, string.Empty));
+        int readCount = 0;
+        var reader = new StubSpatialStateReader(_ =>
+        {
+            readCount++;
+            return readCount >= 3
+                ? new WindowsSpatialReadback(true, SpatialMode.DtsHeadphoneX, WindowsSpatialStateReader.DtsHeadphoneXFormatGuid)
+                : new WindowsSpatialReadback(true, SpatialMode.Off, WindowsSpatialStateReader.EmptyFormatGuid);
+        });
+
+        var service = new SpatialAudioService(
+            processRunner: runner,
+            configuredExecutablePath: exePath,
+            deviceId: SpatialAudioService.DefaultDeviceId,
+            appBaseDirectory: null,
+            localAppDataDirectory: null,
+            pathEnvironmentVariable: null,
+            fileExists: _ => true,
+            spatialStateReader: reader,
+            dtsVerificationTimeout: TimeSpan.FromMilliseconds(450),
+            dtsVerificationPollInterval: TimeSpan.FromMilliseconds(10));
+
+        SpatialSwitchResult result = await service.SetModeAsync(SpatialMode.DtsHeadphoneX);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, result.VerifiedActiveMode);
+        Assert.True(readCount >= 3);
+    }
+
+    [Fact]
+    public async Task SetModeAsync_DtsReadbackRejectedWhileOff_ReturnsFailureWithActualModeOff()
+    {
+        string exePath = @"C:\app\Tools\SoundVolumeView.exe";
+        var runner = new FakeProcessRunner(_ => new ProcessExecutionResult(0, string.Empty, string.Empty));
+        var reader = new StubSpatialStateReader(_ =>
+            new WindowsSpatialReadback(true, SpatialMode.Off, WindowsSpatialStateReader.EmptyFormatGuid));
+        var service = CreateServiceWithReader(runner, exePath, reader);
+
+        SpatialSwitchResult result = await service.SetModeAsync(SpatialMode.DtsHeadphoneX);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, result.RequestedMode);
+        Assert.Equal(SpatialMode.Off, result.VerifiedActiveMode);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(SpatialAudioService.DtsActivationFailedMessage, result.ErrorMessage);
+        Assert.Equal(SpatialMode.Off, await service.GetActiveModeAsync());
+    }
+
+    [Fact]
+    public async Task SetModeAsync_DtsReadbackRejectedWhileWindowsSonicActive_PreservesRealActiveMode()
+    {
+        string exePath = @"C:\app\Tools\SoundVolumeView.exe";
+        var runner = new FakeProcessRunner(_ => new ProcessExecutionResult(0, string.Empty, string.Empty));
+        var reader = new StubSpatialStateReader(_ =>
+            new WindowsSpatialReadback(true, SpatialMode.WindowsSonic, WindowsSpatialStateReader.WindowsSonicFormatGuid));
+        var service = CreateServiceWithReader(runner, exePath, reader);
+
+        SpatialSwitchResult result = await service.SetModeAsync(SpatialMode.DtsHeadphoneX);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(SpatialMode.DtsHeadphoneX, result.RequestedMode);
+        Assert.Equal(SpatialMode.WindowsSonic, result.VerifiedActiveMode);
+        Assert.Equal(SpatialAudioService.DtsActivationFailedMessage, result.ErrorMessage);
+        Assert.Equal(SpatialMode.WindowsSonic, await service.GetActiveModeAsync());
+    }
+
+    [Fact]
+    public void WindowsSpatialStateReader_MapsGuidsAndBuildsWinRtRenderDeviceIds()
+    {
+        Assert.Equal(
+            SpatialMode.DtsHeadphoneX,
+            WindowsSpatialStateReader.MapFormatGuidToSpatialMode(WindowsSpatialStateReader.DtsHeadphoneXFormatGuid));
+        Assert.Equal(
+            SpatialMode.DtsHeadphoneX,
+            WindowsSpatialStateReader.MapFormatGuidToSpatialMode(WindowsSpatialStateReader.DtsHeadphoneXFormatGuid.ToUpperInvariant()));
+        Assert.Equal(
+            SpatialMode.DtsHeadphoneX,
+            WindowsSpatialStateReader.MapFormatGuidToSpatialMode("4444acb0-8dc0-4c2c-a0d8-2c76db470f86"));
+        Assert.Equal(
+            SpatialMode.WindowsSonic,
+            WindowsSpatialStateReader.MapFormatGuidToSpatialMode(WindowsSpatialStateReader.WindowsSonicFormatGuid));
+        Assert.Equal(
+            SpatialMode.Off,
+            WindowsSpatialStateReader.MapFormatGuidToSpatialMode(WindowsSpatialStateReader.EmptyFormatGuid));
+        Assert.Equal(SpatialMode.Off, WindowsSpatialStateReader.MapFormatGuidToSpatialMode(string.Empty));
+        Assert.Equal(SpatialMode.Off, WindowsSpatialStateReader.MapFormatGuidToSpatialMode("{11111111-2222-3333-4444-555555555555}"));
+
+        const string mmId = "{0.0.0.00000000}.{2b61f443-350a-4a04-869f-c318b3878296}";
+        Assert.True(WindowsSpatialStateReader.TryBuildWinRtRenderDeviceId(mmId, out string winRtId));
+        Assert.Equal($@"\\?\SWD#MMDEVAPI#{mmId}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}", winRtId);
+
+        Assert.False(WindowsSpatialStateReader.TryBuildWinRtRenderDeviceId(SpatialAudioService.DefaultDeviceId, out _));
+
+        // Live non-throwing smoke test against combase.dll on Windows 10/11.
+        var reader = new WindowsSpatialStateReader();
+        _ = reader.ReadActiveSpatialState(SpatialAudioService.DefaultDeviceId);
+        Assert.False(reader.ReadActiveSpatialState(SpatialAudioService.DefaultDeviceId).IsReadbackAvailable);
+    }
+
+    [Fact]
+    public void WindowsSpatialStateReader_ReadsLiveActiveRenderEndpointsWithoutError()
+    {
+        var reader = new WindowsSpatialStateReader();
+        using var enumerator = new MMDeviceEnumerator();
+        MMDeviceCollection endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+
+        foreach (MMDevice device in endpoints)
+        {
+            using (device)
+            {
+                WindowsSpatialReadback readback = reader.ReadActiveSpatialState(device.ID);
+                Assert.True(readback.IsReadbackAvailable, $"Expected WinRT spatial readback to succeed for endpoint '{device.ID}'.");
+                Assert.True(readback.ActiveMode.HasValue, $"Expected ActiveMode to be populated for endpoint '{device.ID}'.");
+            }
+        }
+    }
+
+    private static SpatialAudioService CreateServiceWithReader(
+        IProcessRunner runner,
+        string exePath,
+        IWindowsSpatialStateReader reader) =>
+        new(
+            processRunner: runner,
+            configuredExecutablePath: exePath,
+            deviceId: SpatialAudioService.DefaultDeviceId,
+            appBaseDirectory: null,
+            localAppDataDirectory: null,
+            pathEnvironmentVariable: null,
+            fileExists: _ => true,
+            spatialStateReader: reader,
+            dtsVerificationTimeout: TimeSpan.FromMilliseconds(30),
+            dtsVerificationPollInterval: TimeSpan.FromMilliseconds(10));
+
+    private sealed class StubSpatialStateReader(Func<string, WindowsSpatialReadback> handler) : IWindowsSpatialStateReader
+    {
+        public WindowsSpatialReadback ReadActiveSpatialState(string deviceId) => handler(deviceId);
     }
 
     private static SpatialAudioService CreateService(HashSet<string> existingFiles, string configuredPath) =>

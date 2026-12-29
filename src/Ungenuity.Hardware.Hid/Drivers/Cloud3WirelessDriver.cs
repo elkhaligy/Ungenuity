@@ -7,7 +7,7 @@ using Ungenuity.Hardware.Hid.Transport;
 namespace Ungenuity.Hardware.Hid.Drivers;
 
 /// <summary>
-/// USB HID wireless driver for HyperX Cloud III Wireless (VID 0x03F0, PID 0x05B7 / 0x0C9D, Usage 0xFF13:0x0001).
+/// USB HID wireless driver for HyperX Cloud III Wireless (VID 0x03F0, PID 0x05B7 / 0x0C9D / 0x0FCC, Usage 0xFF13:0x0001).
 /// Protocol attribution (MIT): HyperHeadset (cloud_iii_wireless.rs) and HyperXWM (TrayApp.cs).
 /// </summary>
 public sealed class Cloud3WirelessDriver
@@ -178,7 +178,7 @@ public sealed class Cloud3WirelessDriver
         HidInterruptSession session = EnsureConnectedSession();
         byte[] request = Cloud3WirelessPacketBuilder.BuildGetSidetoneVolume(session.MaxOutputReportLength);
 
-        // The 0x05B7/0x0C9D dongle serves a 1-query lazy cache on GET 0x88: query #1 triggers
+        // The 0x05B7/0x0C9D/0x0FCC dongle serves a 1-query lazy cache on GET 0x88: query #1 triggers
         // the RF refresh and query #2 returns the settled hardware value.
         _ = await ExecuteQueryAsync(
             session,
@@ -287,6 +287,7 @@ public sealed class Cloud3WirelessDriver
     protected override IOException CreateTransportOpenFailedException() =>
         new(
             $"HyperX Cloud III Wireless HID receiver (VID 0x{Cloud3WirelessPacketBuilder.VendorId:X4}, " +
+            $"PIDs {string.Join(" / ", _candidateProductIds.Select(static p => $"0x{p:X4}"))}, " +
             $"Usage 0x{Cloud3WirelessPacketBuilder.TargetUsagePage:X4}:0x{Cloud3WirelessPacketBuilder.TargetUsage:X4}) " +
             "was not found or could not be opened.");
 

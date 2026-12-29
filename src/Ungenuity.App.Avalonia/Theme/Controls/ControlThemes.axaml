@@ -7,6 +7,7 @@
     <ResourceInclude Source="avares://Ungenuity/Theme/Controls/SegmentedModePill.axaml" />
     <ResourceInclude Source="avares://Ungenuity/Theme/Controls/CobaltToggleSwitch.axaml" />
     <ResourceInclude Source="avares://Ungenuity/Theme/Controls/PrecisionSlider.axaml" />
+    <ResourceInclude Source="avares://Ungenuity/Theme/Controls/InlineDbReadout.axaml" />
     <ResourceInclude Source="avares://Ungenuity/Theme/Controls/ButtonsAndPills.axaml" />
   </ResourceDictionary.MergedDictionaries>
 

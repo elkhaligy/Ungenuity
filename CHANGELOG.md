@@ -2,6 +2,14 @@
 
 All notable changes to **Ungenuity** are documented in this file.
 
+## [3.1.0] - 2026-12-29
+
+### Added
+- **2026 HyperX Cloud III Wired (`0x03F0:0x03CC`, `0x03F0:0x0ACE`) & Cloud III Wireless (`0x03F0:0x0FCC`) Support:** Extended `Cloud3WiredPacketBuilder`, `Cloud3WiredDriver`, `Cloud3WirelessPacketBuilder`, `Cloud3WirelessDriver`, `HeadsetDriverRegistry`, `HeadsetAudioTarget`, `Ungenuity.Probe`, and `packaging/linux/60-ungenuity.rules` to support all three new revisions identically, matching wired endpoints purely by `Usage 0x01C0:0x0001` + 62-byte Feature Report without `Col02`/`MI_03` path assumptions.
+- **Cloud III S Wireless On-Device Hardware EQ Preamp Lock & Peak Shift:** When On-Device Hardware EQ is active, locks/dims the Software Preamp controls without losing the saved `ManualPreampDb`, displays an inline headroom guidance hint, and adds a one-click **Normalize EQ** command that lowers all 10 bands equally by `max(bands)` rounded to `0.1 dB`, clamps at `-8.0 dB`, and reports when any band reaches the limit.
+- **Smooth `0.1 dB` EQ & Preamp Fine-Tuning:** Added `DbValueParser`, `InlineDbReadout` click-to-edit controls, and smooth zero-fight-back pointer dragging (`IsSnapToTickEnabled="False"`, `TickPlacement="None"`, `SmallChange="0.1"`, `LargeChange="1.0"`) with double-click `0.0 dB` reset across `VerticalEqSlider`, `PrecisionSlider`, and `EqCurveControl`. Debounces Software EQ writes (~75 ms) and defers Cloud III S Hardware EQ HID commits until pointer release (or ~250 ms idle after keyboard/typed edits).
+- **Windows DTS Headphone:X Post-Apply Validation:** Added `WindowsSpatialStateReader` (`Windows.Media.Audio.SpatialAudioDeviceConfiguration` via `combase.dll`) and polling readback verification (~450 ms window) in `SpatialAudioService` (Windows-only; `Ungenuity.Audio.Linux` untouched). Reverts `SpatialAudioViewModel` selection silently to the real active mode on failed/unlicensed activation, surfaces an inline licensing notice in `SpatialAudioView`, ignores stale async completions in `MainViewModel`, and falls back cleanly in `ShortcutDispatcher` `Toggle Spatial Audio` without looping.
+
 ## [2.4.0] - 2026-12-24
 
 ### Added
