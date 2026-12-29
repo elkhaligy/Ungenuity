@@ -91,17 +91,22 @@ public sealed class HeadsetDriverRegistryTests
     {
         var registry = HeadsetDriverRegistry.CreateDefault();
 
-        ushort[] allPids = [0x089D, 0x05B7, 0x0C9D, 0x06BE, 0x02CC];
+        ushort[] allPids = [0x089D, 0x03CC, 0x0ACE, 0x05B7, 0x0C9D, 0x0FCC, 0x06BE, 0x02CC];
         foreach (ushort pid in allPids)
         {
             Assert.True(registry.IsSupported(0x03F0, pid), $"PID 0x{pid:X4} should be registered.");
         }
 
         // Verify exact driver types and Experimental flags
-        var wired = Assert.IsType<Cloud3WiredDriver>(registry.CreateDriver(0x03F0, 0x089D));
-        Assert.False(wired.Capabilities.HasFlag(HeadsetCapabilities.Experimental));
+        foreach (ushort wiredPid in new ushort[] { 0x089D, 0x03CC, 0x0ACE })
+        {
+            var wired = Assert.IsType<Cloud3WiredDriver>(registry.CreateDriver(0x03F0, wiredPid));
+            Assert.False(wired.Capabilities.HasFlag(HeadsetCapabilities.Experimental));
+            Assert.Equal(wiredPid, wired.ProductId);
+            Assert.Equal(HeadsetAudioTarget.Cloud3Wired, wired.AudioTarget);
+        }
 
-        foreach (ushort wirelessPid in new ushort[] { 0x05B7, 0x0C9D })
+        foreach (ushort wirelessPid in new ushort[] { 0x05B7, 0x0C9D, 0x0FCC })
         {
             Assert.True(registry.TryGetDescriptor(0x03F0, wirelessPid, out var wirelessDesc));
             Assert.NotNull(wirelessDesc);
@@ -110,6 +115,7 @@ public sealed class HeadsetDriverRegistryTests
             var wireless = Assert.IsType<Cloud3WirelessDriver>(registry.CreateDriver(0x03F0, wirelessPid));
             Assert.False(wireless.Capabilities.HasFlag(HeadsetCapabilities.Experimental));
             Assert.True(wireless.Capabilities.HasFlag(HeadsetCapabilities.SidetoneLevel));
+            Assert.Equal(wirelessPid, wireless.ProductId);
             Assert.Equal(HeadsetAudioTarget.Cloud3Wireless, wireless.AudioTarget);
         }
 
@@ -125,31 +131,43 @@ public sealed class HeadsetDriverRegistryTests
             Assert.Equal(HeadsetAudioTarget.Cloud3SWireless, sWireless.AudioTarget);
         }
 
-        // Priority ordering: Wired (0x089D) > Cloud III S (0x06BE / 0x02CC) > Cloud III Wireless (0x05B7 / 0x0C9D)
+        // Priority ordering: Wired (0x089D / 0x03CC / 0x0ACE) > Cloud III S (0x06BE / 0x02CC) > Cloud III Wireless (0x05B7 / 0x0C9D / 0x0FCC)
         var orderedWhenAllDetected = registry.FindSupportedDescriptors(
         [
+            (0x03F0, 0x0FCC),
             (0x03F0, 0x0C9D),
             (0x03F0, 0x05B7),
             (0x03F0, 0x02CC),
             (0x03F0, 0x06BE),
+            (0x03F0, 0x0ACE),
+            (0x03F0, 0x03CC),
             (0x03F0, 0x089D),
         ]);
 
         Assert.Equal(
-            [0x089D, 0x06BE, 0x02CC, 0x05B7, 0x0C9D],
+            [0x089D, 0x03CC, 0x0ACE, 0x06BE, 0x02CC, 0x05B7, 0x0C9D, 0x0FCC],
             orderedWhenAllDetected.Select(d => d.ProductId).ToArray());
     }
 
     [Fact]
-    public void CreateDefault_InjectsTraceLoggerIntoCloud3WiredDriver()
+    public void CreateDefault_InjectsTraceLoggerIntoCloud3WiredAndWirelessPids()
     {
         var traceLogger = new Ungenuity.Hardware.Hid.Diagnostics.FileHidTraceLogger(
             Path.Combine(Path.GetTempPath(), $"ungenuity-reg-trace-{Guid.NewGuid():N}.log"),
             enabled: false);
         var registry = HeadsetDriverRegistry.CreateDefault(traceLogger);
 
-        var wiredDriver = Assert.IsType<Cloud3WiredDriver>(registry.CreateDriver(0x03F0, 0x089D));
-        Assert.Same(traceLogger, wiredDriver.TraceLogger);
+        foreach (ushort wiredPid in new ushort[] { 0x089D, 0x03CC, 0x0ACE })
+        {
+            var wiredDriver = Assert.IsType<Cloud3WiredDriver>(registry.CreateDriver(0x03F0, wiredPid));
+            Assert.Same(traceLogger, wiredDriver.TraceLogger);
+        }
+
+        foreach (ushort wirelessPid in new ushort[] { 0x05B7, 0x0C9D, 0x0FCC })
+        {
+            var wirelessDriver = Assert.IsType<Cloud3WirelessDriver>(registry.CreateDriver(0x03F0, wirelessPid));
+            Assert.Same(traceLogger, wirelessDriver.TraceLogger);
+        }
     }
 
     [Fact]
@@ -197,9 +215,9 @@ public sealed class HeadsetDriverRegistryTests
         }
 
         Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wired.VendorId);
-        Assert.Equal([0x089D], HeadsetAudioTarget.Cloud3Wired.ProductIds);
+        Assert.Equal([0x089D, 0x03CC, 0x0ACE], HeadsetAudioTarget.Cloud3Wired.ProductIds);
         Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3Wireless.VendorId);
-        Assert.Equal([0x05B7, 0x0C9D], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
+        Assert.Equal([0x05B7, 0x0C9D, 0x0FCC], HeadsetAudioTarget.Cloud3Wireless.ProductIds);
         Assert.Equal(0x03F0, HeadsetAudioTarget.Cloud3SWireless.VendorId);
         Assert.Equal([0x06BE, 0x02CC], HeadsetAudioTarget.Cloud3SWireless.ProductIds);
         Assert.Equal(0x03F0, HeadsetAudioTarget.CloudAlphaWireless.VendorId);

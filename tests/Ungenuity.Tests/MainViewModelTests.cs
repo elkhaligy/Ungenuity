@@ -132,6 +132,45 @@ public sealed class MainViewModelTests
         Assert.Contains("SoundVolumeView.exe", harness.MainViewModel.SpatialAudio.StatusMessage, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(SpatialMode.Off)]
+    [InlineData(SpatialMode.WindowsSonic)]
+    public async Task FailedDtsReadback_RevertsUiSelectionShowsNoticeAndDoesNotLoopOnProfileSwitchOrReconnect(
+        SpatialMode actualActiveMode)
+    {
+        const string expectedMsg =
+            "DTS Headphone:X could not be enabled on this headset. Install DTS Sound Unbound from the Microsoft Store and verify that your headset or Microsoft account has an active license.";
+
+        using var harness = new TestHarness(
+            HeadsetCapabilities.SidetoneToggle | HeadsetCapabilities.SidetoneLevel);
+        harness.SpatialService.NextResult = new SpatialSwitchResult(
+            Succeeded: false,
+            RequestedMode: SpatialMode.DtsHeadphoneX,
+            ExitCode: 0,
+            ErrorMessage: expectedMsg,
+            VerifiedActiveMode: actualActiveMode);
+
+        await harness.MainViewModel.InitializeAsync();
+        await harness.MainViewModel.SpatialAudio.SelectModeCommand.ExecuteAsync(SpatialMode.DtsHeadphoneX);
+
+        Assert.Equal(actualActiveMode, harness.MainViewModel.SpatialAudio.SelectedMode);
+        Assert.True(harness.MainViewModel.SpatialAudio.HasStatusMessage);
+        Assert.True(harness.MainViewModel.SpatialAudio.IsStatusError);
+        Assert.Equal(expectedMsg, harness.MainViewModel.SpatialAudio.StatusMessage);
+
+        // Switching to a profile requesting DTS ("competitive-fps") reverts cleanly without looping.
+        await harness.MainViewModel.SelectProfileByIdAsync("competitive-fps");
+        await Task.Delay(50);
+        Assert.Equal(actualActiveMode, harness.MainViewModel.SpatialAudio.SelectedMode);
+        Assert.Equal(expectedMsg, harness.MainViewModel.SpatialAudio.StatusMessage);
+
+        // Reconnect re-applies profile and still reverts cleanly without stalling or crashing.
+        harness.Driver.SimulateConnectionChanged(false);
+        harness.Driver.SimulateConnectionChanged(true);
+        await Task.Delay(50);
+        Assert.Equal(actualActiveMode, harness.MainViewModel.SpatialAudio.SelectedMode);
+    }
+
     [Fact]
     public async Task UsbReconnect_AutomaticallyReappliesActiveUserProfile()
     {
@@ -653,6 +692,41 @@ public sealed class MainViewModelTests
         var call = Assert.Single(harness.SpatialService.SetModeCalls);
         Assert.Equal(SpatialMode.WindowsSonic, call.Mode);
         Assert.Equal(alphaPlayback, call.ResolvedPlaybackAtCall);
+    }
+
+    [Fact]
+    public async Task EditingBandAfterSave_DismissesNonErrorStatusBanner_WhilePreservingErrorBanner()
+    {
+        using var harness = new TestHarness(HeadsetCapabilities.SidetoneToggle | HeadsetCapabilities.SidetoneLevel);
+        MainViewModel vm = harness.MainViewModel;
+        await vm.InitializeAsync();
+
+        vm.AudioEq.Bands[0].GainDb = 2.0;
+        Assert.True(vm.HasUnsavedChanges);
+
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        Assert.False(vm.HasUnsavedChanges);
+        Assert.True(vm.IsStatusBannerOpen);
+        Assert.False(vm.IsStatusBannerError);
+        Assert.Equal("Profile Saved", vm.StatusBannerTitle);
+
+        vm.AudioEq.Bands[0].GainDb = 3.5;
+        Assert.True(vm.HasUnsavedChanges);
+        Assert.False(vm.IsStatusBannerOpen);
+
+        await vm.SaveProfileCommand.ExecuteAsync(null);
+        Assert.False(vm.HasUnsavedChanges);
+
+        harness.Driver.ThrowOnConnect = true;
+        await vm.DeviceDiagnostics.ReconnectHeadsetCommand.ExecuteAsync(null);
+        Assert.False(vm.HasUnsavedChanges);
+        Assert.True(vm.IsStatusBannerOpen);
+        Assert.True(vm.IsStatusBannerError);
+
+        vm.AudioEq.Bands[1].GainDb = -1.5;
+        Assert.True(vm.HasUnsavedChanges);
+        Assert.True(vm.IsStatusBannerOpen);
+        Assert.True(vm.IsStatusBannerError);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 2000)

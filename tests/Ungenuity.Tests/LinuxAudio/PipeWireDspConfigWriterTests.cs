@@ -1123,4 +1123,72 @@ public sealed class PipeWireDspConfigWriterTests : IDisposable
         BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(40, 4), 0);
         File.WriteAllBytes(path, wav);
     }
+
+    [Fact]
+    public async Task PlaybackPipeline_Formats01DbValuesInvariantlyInConfigAndLiveProps()
+    {
+        string pwDumpJson = CreatePwDumpJson(hardwareSinkId: 51, virtualSinkId: 91);
+        var runner = new FakeLinuxProcessRunner
+        {
+            CommandHandler = (exe, _) => exe.EndsWith("pw-dump", StringComparison.Ordinal)
+                ? new LinuxProcessResult(0, pwDumpJson, string.Empty)
+                : new LinuxProcessResult(0, string.Empty, string.Empty),
+        };
+
+        using var writer = new PipeWireDspConfigWriter(
+            runner,
+            configDirectoryOverride: _tempDir,
+            virtualNodePollInterval: TimeSpan.Zero,
+            teardownHandoffDelay: TimeSpan.Zero,
+            virtualNodePollMaxAttempts: 3);
+        writer.SetResolvedEndpoints(
+            new AudioEndpointInfo("hw.cloud3.sink", "HyperX Cloud III", IsDefault: true),
+            captureEndpoint: null);
+
+        var eq1 = new EqProfile(
+            "Fine1",
+            PreampDb: -0.6,
+            Bands:
+            [
+                new EqBand(32, 1.3),
+                new EqBand(64, -2.7),
+                new EqBand(125, 0.1),
+                new EqBand(250, -0.1),
+                new EqBand(500, 0.0),
+                new EqBand(1000, 0.4),
+                new EqBand(2000, -1.8),
+                new EqBand(4000, 0.9),
+                new EqBand(8000, -0.3),
+                new EqBand(16000, 0.2),
+            ]);
+
+        System.Globalization.CultureInfo original = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR");
+            await writer.ApplyPlaybackAsync(eq1);
+
+            string config = await File.ReadAllTextAsync(writer.PlaybackConfigPath);
+            Assert.Contains("\"Gain\" = -1.9", config, StringComparison.Ordinal);
+            Assert.Contains("\"Gain\" = 1.3", config, StringComparison.Ordinal);
+            Assert.Contains("\"Gain\" = -2.7", config, StringComparison.Ordinal);
+            Assert.Contains("\"Gain\" = 0.1", config, StringComparison.Ordinal);
+
+            var eq2 = eq1 with
+            {
+                Bands = [new EqBand(32, 1.4), .. eq1.Bands.Skip(1)],
+            };
+            await writer.ApplyPlaybackAsync(eq2);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = original;
+        }
+
+        RecordedCommand liveCmd = Assert.Single(runner.ExecutedCommands, c => c.FileName.EndsWith("pw-cli", StringComparison.Ordinal));
+        Assert.Contains("\"eq_preamp:Gain\" -2.0", liveCmd.Arguments[3], StringComparison.Ordinal);
+        Assert.Contains("\"eq_band_0:Gain\" 1.4", liveCmd.Arguments[3], StringComparison.Ordinal);
+        Assert.Contains("\"eq_band_1:Gain\" -2.7", liveCmd.Arguments[3], StringComparison.Ordinal);
+        Assert.Contains("\"eq_band_2:Gain\" 0.1", liveCmd.Arguments[3], StringComparison.Ordinal);
+    }
 }

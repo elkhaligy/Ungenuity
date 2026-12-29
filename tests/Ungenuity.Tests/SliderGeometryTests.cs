@@ -114,12 +114,79 @@ public sealed class SliderGeometryTests
         Assert.Equal((trackTop + trackBottom) / 2.0, slider.ValueToPosition(0.0, bounds), precision: 6);
         Assert.Equal(trackBottom, slider.ValueToPosition(-12.0, bounds), precision: 6);
 
-        // Snapping to 0.5 dB steps
-        double nearHalfX = slider.ValueToPosition(3.6, bounds);
-        Assert.Equal(3.5, slider.PositionToValue(new Point(centerX, nearHalfX), bounds));
+        // Smooth 0.1 dB precision defaults (no tick snapping, no visual tick marks)
+        Assert.False(slider.IsSnapToTickEnabled);
+        Assert.Equal(Avalonia.Controls.TickPlacement.None, slider.TickPlacement);
+        Assert.Equal(0.1, slider.SmallChange, precision: 6);
+        Assert.Equal(1.0, slider.LargeChange, precision: 6);
+
+        // Quantizing to 0.1 dB steps (3.6 stays 3.6, not snapped to 3.5)
+        double pos36 = slider.ValueToPosition(3.6, bounds);
+        Assert.Equal(3.6, slider.PositionToValue(new Point(centerX, pos36), bounds), precision: 6);
+
+        double posNeg27 = slider.ValueToPosition(-2.7, bounds);
+        Assert.Equal(-2.7, slider.PositionToValue(new Point(centerX, posNeg27), bounds), precision: 6);
 
         // Out-of-bounds clamping
         Assert.Equal(12.0, slider.PositionToValue(new Point(centerX, -20.0), bounds));
         Assert.Equal(-12.0, slider.PositionToValue(new Point(centerX, height + 20.0), bounds));
+    }
+
+    [Fact]
+    public void PrecisionSlider_PreampMode_QuantizesTo01DbWithoutSnappingToTicks()
+    {
+        var slider = new PrecisionSlider
+        {
+            Minimum = -12.0,
+            Maximum = 12.0,
+            ZeroValue = 0.0,
+            IsBipolar = true,
+            ShowDetentTicks = false,
+            IsSnapToTickEnabled = false,
+            SmallChange = 0.1,
+            LargeChange = 1.0,
+            QuantizeToSmallChange = true,
+            DoubleClickResetsToZero = true,
+        };
+
+        Assert.Equal(1.3, slider.SnapValue(1.26), precision: 6);
+        Assert.Equal(-2.7, slider.SnapValue(-2.74), precision: 6);
+        Assert.Equal(0.0, slider.SnapValue(-0.01), precision: 6);
+        Assert.Equal(-12.0, slider.SnapValue(-15.0), precision: 6);
+        Assert.Equal(12.0, slider.SnapValue(15.0), precision: 6);
+    }
+
+    [Theory]
+    [InlineData(-12.0, 12.0, 48.0)]
+    [InlineData(-12.0, 12.0, 72.0)]
+    [InlineData(-12.0, 12.0, 96.0)]
+    [InlineData(-12.0, 12.0, 140.0)]
+    [InlineData(-12.0, 12.0, 200.0)]
+    [InlineData(-8.0, 8.0, 48.0)]
+    [InlineData(-8.0, 8.0, 72.0)]
+    [InlineData(-8.0, 8.0, 96.0)]
+    [InlineData(-8.0, 8.0, 140.0)]
+    [InlineData(-8.0, 8.0, 200.0)]
+    public void VerticalEqSlider_ThumbAndTrackStayStrictlyInsideBoundsAtExtremes(double minDb, double maxDb, double height)
+    {
+        var slider = new VerticalEqSlider
+        {
+            Minimum = minDb,
+            Maximum = maxDb,
+        };
+
+        var bounds = new Size(36.0, height);
+        (double trackTop, double trackBottom, _) = slider.GetTrackGeometry(bounds);
+
+        Assert.True(slider.ClipToBounds);
+        Assert.True(trackTop >= VerticalEqSlider.ThumbRadius + 2.0, $"trackTop={trackTop} too small for thumb clearance");
+        Assert.True(height - trackBottom >= VerticalEqSlider.ThumbRadius + 2.0, $"bottom clearance={height - trackBottom} too small");
+
+        double topY = slider.ValueToPosition(maxDb, bounds);
+        double bottomY = slider.ValueToPosition(minDb, bounds);
+        double outerThumbRadius = VerticalEqSlider.ThumbRadius + 2.0;
+
+        Assert.True(topY - outerThumbRadius >= 0.0, $"Top thumb edge {topY - outerThumbRadius} overflows top bound");
+        Assert.True(bottomY + outerThumbRadius <= height, $"Bottom thumb edge {bottomY + outerThumbRadius} overflows height {height}");
     }
 }

@@ -5,6 +5,8 @@
              x:Class="Ungenuity.App.Avalonia.Views.SoundEqView"
              x:DataType="pvm:MainViewModel">
 
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                VerticalScrollBarVisibility="Auto">
   <Grid RowDefinitions="*,Auto"
         RowSpacing="{DynamicResource PageGridGap}">
 
@@ -12,12 +14,20 @@
     <controls:CardContainer Grid.Row="0"
                             Padding="{DynamicResource PageCardPadding}"
                             IsActive="{Binding AudioEq.IsEqActive}">
-      <Grid RowDefinitions="Auto,Auto,Auto,*,Auto">
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="1.1*" MinHeight="140" MaxHeight="208" />
+          <RowDefinition Height="*" MinHeight="172" />
+          <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
 
-        <!-- Clean EQ Header Strip: Title + Single APO/EQ Pill | Preamp + Bypass + Reset Flat -->
+        <!-- Clean EQ Header Strip: Title + Single APO/EQ Pill | Shift Peak + Bypass + Reset Flat -->
         <Grid Grid.Row="0"
               ColumnDefinitions="*,Auto"
-              Margin="0,0,0,12">
+              Margin="0,0,0,10">
           <StackPanel Grid.Column="0"
                       Orientation="Horizontal"
                       Spacing="10"
@@ -32,35 +42,15 @@
 
           <StackPanel Grid.Column="1"
                       Orientation="Horizontal"
-                      Spacing="12"
+                      Spacing="10"
                       VerticalAlignment="Center">
 
-            <!-- Compact Preamp Control & Live Readout -->
-            <Border Background="{DynamicResource BgGraphWell}"
-                    BorderBrush="{DynamicResource BorderSubtle}"
-                    BorderThickness="1"
-                    CornerRadius="{DynamicResource RadiusControl}"
-                    Padding="10,4"
-                    ToolTip.Tip="Effective preamp headroom (manual preamp minus peak positive band boost)">
-              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <TextBlock Classes="muted-text"
-                           VerticalAlignment="Center"
-                           Text="PREAMP" />
-                <Button Classes="secondary micro-stepper"
-                        Content="-"
-                        ToolTip.Tip="Decrease manual preamp (-0.5 dB)"
-                        Command="{Binding AudioEq.NudgePreampDownCommand}" />
-                <TextBlock Classes="metric-accent"
-                           MinWidth="60"
-                           TextAlignment="Center"
-                           VerticalAlignment="Center"
-                           Text="{Binding AudioEq.EffectivePreampDisplay}" />
-                <Button Classes="secondary micro-stepper"
-                        Content="+"
-                        ToolTip.Tip="Increase manual preamp (+0.5 dB)"
-                        Command="{Binding AudioEq.NudgePreampUpCommand}" />
-              </StackPanel>
-            </Border>
+            <!-- One-click Normalize EQ (On-Device Hardware EQ only) -->
+            <Button Classes="secondary compact"
+                    Content="Normalize EQ"
+                    ToolTip.Tip="Lowers all bands equally so the highest peak sits at 0.0 dB."
+                    IsVisible="{Binding AudioEq.ShowShiftPeakToZeroButton}"
+                    Command="{Binding AudioEq.ShiftPeakToZeroCommand}" />
 
             <!-- EQ Bypass Toggle -->
             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -77,41 +67,149 @@
           </StackPanel>
         </Grid>
 
-        <!-- Inline DSP Backend Notice (Only when Software EQ is active and backend is unavailable) -->
+        <!-- Compact Preamp & Auto-Headroom Strip (Locked/Dimmed during On-Device Hardware EQ) -->
         <Border Grid.Row="1"
                 Margin="0,0,0,10"
-                Padding="12,9"
-                CornerRadius="{DynamicResource RadiusControl}"
                 Background="{DynamicResource BgGraphWell}"
-                BorderBrush="{DynamicResource StatusWarningBorder}"
+                BorderBrush="{DynamicResource BorderSubtle}"
                 BorderThickness="1"
-                IsVisible="{Binding ShowSoftwareEqDspNotice}">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                CornerRadius="{DynamicResource RadiusControl}"
+                Padding="12,6">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
             <TextBlock Grid.Column="0"
-                       Classes="secondary-text"
+                       Classes="muted-text"
                        VerticalAlignment="Center"
-                       TextWrapping="Wrap"
-                       Text="{Binding SoftwareEqDspNoticeText}" />
-            <Button Grid.Column="1"
-                    Classes="secondary compact"
+                       Text="PREAMP" />
+
+            <!-- Interactive Manual Preamp Controls -->
+            <Grid Grid.Column="1"
+                  ColumnDefinitions="Auto,*,Auto,Auto"
+                  ColumnSpacing="8"
+                  VerticalAlignment="Center"
+                  IsEnabled="{Binding AudioEq.IsPreampEditable}"
+                  Opacity="{Binding AudioEq.IsPreampEditable, Converter={StaticResource BoolToOpacityConverter}}">
+              <Button Grid.Column="0"
+                      Classes="secondary micro-stepper"
+                      Content="-"
+                      ToolTip.Tip="Decrease manual preamp (-0.1 dB)"
+                      Command="{Binding AudioEq.NudgePreampDownCommand}" />
+              <controls:PrecisionSlider Grid.Column="1"
+                                        Height="24"
+                                        MinHeight="24"
+                                        Minimum="-12.0"
+                                        Maximum="12.0"
+                                        ZeroValue="0.0"
+                                        IsBipolar="True"
+                                        ShowDetentTicks="False"
+                                        IsSnapToTickEnabled="False"
+                                        TickPlacement="None"
+                                        SmallChange="0.1"
+                                        LargeChange="1.0"
+                                        QuantizeToSmallChange="True"
+                                        DoubleClickResetsToZero="True"
+                                        DragStartedCommand="{Binding AudioEq.BeginInteractiveDragCommand}"
+                                        DragCompletedCommand="{Binding AudioEq.EndInteractiveDragCommand}"
+                                        Value="{Binding AudioEq.ManualPreampDb, Mode=TwoWay}"
+                                        ToolTip.Tip="Manual software preamp (-12.0 to +12.0 dB); double-click to reset to 0.0 dB" />
+              <Button Grid.Column="2"
+                      Classes="secondary micro-stepper"
+                      Content="+"
+                      ToolTip.Tip="Increase manual preamp (+0.1 dB)"
+                      Command="{Binding AudioEq.NudgePreampUpCommand}" />
+              <controls:InlineDbReadout Grid.Column="3"
+                                        MinWidth="68"
+                                        IsAccent="True"
+                                        Minimum="-12.0"
+                                        Maximum="12.0"
+                                        Value="{Binding AudioEq.ManualPreampDb, Mode=TwoWay}"
+                                        DisplayText="{Binding AudioEq.ManualPreampDisplay}"
+                                        ToolTip.Tip="Click to type an exact preamp value (Enter to apply, Esc to cancel)" />
+            </Grid>
+
+            <!-- Effective Headroom Readout (or Hardware EQ Locked Label) -->
+            <Border Grid.Column="2"
+                    Background="{DynamicResource BgCardElevated}"
+                    BorderBrush="{DynamicResource BorderSubtle}"
+                    BorderThickness="1"
+                    CornerRadius="{DynamicResource RadiusPill}"
+                    Padding="9,3"
                     VerticalAlignment="Center"
-                    Content="Open Settings →"
-                    Command="{Binding NavigateToTabCommand}"
-                    CommandParameter="6" />
+                    ToolTip.Tip="Effective preamp headroom applied to software DSP (manual preamp minus peak positive band boost)">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Classes="muted-text"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding !AudioEq.IsHardwareEqModeActive}"
+                           Text="HEADROOM" />
+                <TextBlock Classes="metric-sm"
+                           VerticalAlignment="Center"
+                           Text="{Binding AudioEq.PreampStatusBadgeText}" />
+              </StackPanel>
+            </Border>
           </Grid>
         </Border>
 
+        <!-- Inline Notices: Missing Software DSP Backend & On-Device Hardware EQ Preamp Hint -->
+        <StackPanel Grid.Row="2" Spacing="8">
+          <Border Margin="0,0,0,10"
+                  Padding="12,9"
+                  CornerRadius="{DynamicResource RadiusControl}"
+                  Background="{DynamicResource BgGraphWell}"
+                  BorderBrush="{DynamicResource StatusWarningBorder}"
+                  BorderThickness="1"
+                  IsVisible="{Binding ShowSoftwareEqDspNotice}">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+              <TextBlock Grid.Column="0"
+                         Classes="secondary-text"
+                         VerticalAlignment="Center"
+                         TextWrapping="Wrap"
+                         Text="{Binding SoftwareEqDspNoticeText}" />
+              <Button Grid.Column="1"
+                      Classes="secondary compact"
+                      VerticalAlignment="Center"
+                      Content="Open Settings →"
+                      Command="{Binding NavigateToTabCommand}"
+                      CommandParameter="6" />
+            </Grid>
+          </Border>
+
+          <Border Margin="0,0,0,10"
+                  Padding="12,8"
+                  CornerRadius="{DynamicResource RadiusControl}"
+                  Background="{DynamicResource BgGraphWell}"
+                  BorderBrush="{DynamicResource AccentInfoBorder}"
+                  BorderThickness="1"
+                  IsVisible="{Binding AudioEq.IsHardwareEqModeActive}">
+            <StackPanel Spacing="4">
+              <TextBlock Classes="secondary-text"
+                         TextWrapping="Wrap"
+                         Text="{Binding AudioEq.HardwareEqPreampHint}" />
+              <TextBlock Classes="metric-warning"
+                         FontSize="{DynamicResource FontSizeMicro}"
+                         TextWrapping="Wrap"
+                         IsVisible="{Binding AudioEq.HasHardwareEqShiftStatusNote}"
+                         Text="{Binding AudioEq.HardwareEqShiftStatusNote}" />
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
         <!-- Widescreen Logarithmic 10-Band EQ Curve (frequency labels shown once on fader lanes below) -->
-        <controls:EqCurveControl Grid.Row="2"
-                                 Height="242"
+        <controls:EqCurveControl Grid.Row="3"
+                                 MinHeight="140"
+                                 MaxHeight="208"
+                                 VerticalAlignment="Stretch"
                                  Bands="{Binding AudioEq.Bands}"
+                                 MinDb="{Binding AudioEq.ActiveBandMinGainDb}"
+                                 MaxDb="{Binding AudioEq.ActiveBandMaxGainDb}"
                                  IsBypassed="{Binding AudioEq.IsEqBypassed}"
+                                 DragStartedCommand="{Binding AudioEq.BeginInteractiveDragCommand}"
+                                 DragCompletedCommand="{Binding AudioEq.EndInteractiveDragCommand}"
                                  ShowBypassOverlayPill="False"
                                  ShowFrequencyLabels="False" />
 
         <!-- 10 Recessed Vertical Studio Fader Lanes -->
-        <ItemsControl Grid.Row="3"
+        <ItemsControl Grid.Row="4"
                       Margin="0,12,0,0"
+                      MinHeight="160"
                       VerticalAlignment="Stretch"
                       ItemsSource="{Binding AudioEq.Bands}"
                       IsEnabled="{Binding AudioEq.IsEqActive}"
@@ -127,20 +225,30 @@
                       BorderBrush="{DynamicResource BorderSubtle}"
                       BorderThickness="1"
                       CornerRadius="{DynamicResource RadiusControl}"
-                      Padding="4,10"
+                      Padding="4,8"
                       Margin="3,0"
                       VerticalAlignment="Stretch">
-                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="8">
-                  <TextBlock Grid.Row="0"
-                             Classes="metric-sm"
-                             HorizontalAlignment="Center"
-                             Text="{Binding GainLabel}" />
+                <Grid RowDefinitions="Auto,*,Auto" RowSpacing="6">
+                  <controls:InlineDbReadout Grid.Row="0"
+                                            Minimum="{Binding MinGainDb}"
+                                            Maximum="{Binding MaxGainDb}"
+                                            Value="{Binding GainDb, Mode=TwoWay}"
+                                            DisplayText="{Binding GainLabel}"
+                                            ToolTip.Tip="Click to type an exact gain value (Enter to apply, Esc to cancel)" />
                   <controls:VerticalEqSlider Grid.Row="1"
-                                             MinHeight="118"
                                              VerticalAlignment="Stretch"
                                              HorizontalAlignment="Center"
+                                             ClipToBounds="True"
+                                             Minimum="{Binding MinGainDb}"
+                                             Maximum="{Binding MaxGainDb}"
+                                             IsSnapToTickEnabled="False"
+                                             TickPlacement="None"
+                                             SmallChange="0.1"
+                                             LargeChange="1.0"
+                                             DragStartedCommand="{Binding BeginDragCommand}"
+                                             DragCompletedCommand="{Binding EndDragCommand}"
                                              Value="{Binding GainDb, Mode=TwoWay}"
-                                             ToolTip.Tip="Drag to adjust band gain; double-click to reset to 0.0 dB" />
+                                             ToolTip.Tip="Drag to adjust band gain (0.1 dB precision); double-click to reset to 0.0 dB" />
                   <TextBlock Grid.Row="2"
                              Classes="muted-text"
                              HorizontalAlignment="Center"
@@ -153,7 +261,7 @@
         </ItemsControl>
 
         <!-- Bottom Quick Profiles Strip -->
-        <Border Grid.Row="4"
+        <Border Grid.Row="5"
                 BorderBrush="{DynamicResource BorderSubtle}"
                 BorderThickness="0,1,0,0"
                 Margin="0,12,0,0"
@@ -183,7 +291,7 @@
             <TextBlock Grid.Column="2"
                        Classes="muted-text"
                        VerticalAlignment="Center"
-                       Text="Double-click node or fader to reset 0 dB" />
+                       Text="Click value to edit · Double-click slider to reset 0 dB" />
           </Grid>
         </Border>
 
@@ -211,4 +319,5 @@
     </controls:CardContainer>
 
   </Grid>
+  </ScrollViewer>
 </UserControl>

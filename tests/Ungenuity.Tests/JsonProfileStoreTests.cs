@@ -322,4 +322,44 @@ public sealed class JsonProfileStoreTests : IDisposable
         Assert.False(loaded.HardwareEqEnabled);
         Assert.False(loaded.EqBypassed);
     }
+
+    [Fact]
+    public async Task SaveAndLoad_Preserves01DbPreampAndBandPrecision()
+    {
+        var writerStore = new JsonProfileStore(_storePath);
+        _ = await writerStore.LoadAllAsync();
+
+        var fineEq = new EqProfile(
+            "Fine",
+            PreampDb: -0.6,
+            Bands:
+            [
+                new EqBand(32, 1.3),
+                new EqBand(64, -2.7),
+                new EqBand(125, 0.1),
+                new EqBand(250, -0.1),
+                new EqBand(500, 0.0),
+                new EqBand(1000, 2.4),
+                new EqBand(2000, -1.8),
+                new EqBand(4000, 3.9),
+                new EqBand(8000, -0.3),
+                new EqBand(16000, 0.2),
+            ]);
+
+        var profile = new UserProfile(
+            Id: "fine-01db",
+            Name: "Fine 0.1 dB",
+            EqProfile: fineEq,
+            MicDspSettings: MicDspSettings.Default,
+            SpatialMode: SpatialMode.Off);
+
+        await writerStore.SaveAsync(profile);
+
+        var readerStore = new JsonProfileStore(_storePath);
+        UserProfile? loaded = await readerStore.LoadAsync("fine-01db");
+
+        Assert.NotNull(loaded);
+        Assert.Equal(-0.6, loaded.EqProfile.PreampDb, precision: 6);
+        Assert.Equal(fineEq.Bands, loaded.EqProfile.Bands);
+    }
 }

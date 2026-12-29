@@ -24,8 +24,24 @@ public sealed class HeadsetDriverRegistry : IHeadsetDriverDiscovery
                 Cloud3WiredPacketBuilder.ProductId,
                 Cloud3WiredDriver.DefaultDisplayName,
                 Cloud3WiredDriver.SupportedCapabilities,
-                () => new Cloud3WiredDriver(traceLogger),
+                () => new Cloud3WiredDriver(Cloud3WiredPacketBuilder.ProductId, traceLogger),
                 priority: 0);
+
+            Register(
+                Cloud3WiredPacketBuilder.VendorId,
+                Cloud3WiredPacketBuilder.ProductIdRev2026,
+                Cloud3WiredDriver.DefaultDisplayName,
+                Cloud3WiredDriver.SupportedCapabilities,
+                () => new Cloud3WiredDriver(Cloud3WiredPacketBuilder.ProductIdRev2026, traceLogger),
+                priority: 1);
+
+            Register(
+                Cloud3WiredPacketBuilder.VendorId,
+                Cloud3WiredPacketBuilder.ProductIdRevAlt,
+                Cloud3WiredDriver.DefaultDisplayName,
+                Cloud3WiredDriver.SupportedCapabilities,
+                () => new Cloud3WiredDriver(Cloud3WiredPacketBuilder.ProductIdRevAlt, traceLogger),
+                priority: 2);
 
             Register(
                 Cloud3SWirelessPacketBuilder.VendorId,
@@ -58,6 +74,14 @@ public sealed class HeadsetDriverRegistry : IHeadsetDriverDiscovery
                 Cloud3WirelessDriver.SupportedCapabilities,
                 () => new Cloud3WirelessDriver(Cloud3WirelessPacketBuilder.ProductIdSecondary, traceLogger),
                 priority: 21);
+
+            Register(
+                Cloud3WirelessPacketBuilder.VendorId,
+                Cloud3WirelessPacketBuilder.ProductIdTertiary,
+                Cloud3WirelessDriver.DefaultDisplayName,
+                Cloud3WirelessDriver.SupportedCapabilities,
+                () => new Cloud3WirelessDriver(Cloud3WirelessPacketBuilder.ProductIdTertiary, traceLogger),
+                priority: 22);
 
             Register(
                 CloudAlphaWirelessProtocol.VendorId,

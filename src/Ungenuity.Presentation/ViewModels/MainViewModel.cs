@@ -71,6 +71,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string? _lastNotifiedMissingDspFeature;
     private bool _initialized;
     private bool _disposed;
+    private bool _dismissStatusBannerOnEdit;
+    private long _spatialRequestSequence;
 
     public MainViewModel(
         IHeadsetDriver activeDriver,
@@ -721,6 +723,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void DismissStatusBanner()
     {
+        _dismissStatusBannerOnEdit = false;
         IsStatusBannerOpen = false;
     }
 
@@ -938,6 +941,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SpatialAudio.LoadFromProfile(profile.SpatialMode, profile.HeSuViWavPath);
         Microphone.LoadFromProfile(profile.MicDspSettings);
         DeviceDiagnostics.LoadFromProfile(profile);
+        AudioEq.IsHardwareEqModeActive = IsHardwareEqActiveForConnectedDriver();
         UpdateDspRequirementPresentation();
         NotifyEqStatusPresentation();
     }
@@ -956,6 +960,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Updates.StatusReporter = ShowStatusBanner;
 
         AudioEq.PropertyChanged += OnChildSettingPropertyChanged;
+        AudioEq.BandsBatchChanged += OnBandGainChanged;
         foreach (EqBandViewModel band in AudioEq.Bands)
         {
             band.GainChanged += OnBandGainChanged;
@@ -973,6 +978,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
         SpatialAudio.SpatialSettingsChanged = async (mode, wavPath) =>
         {
+            long requestSeq = Interlocked.Increment(ref _spatialRequestSequence);
+
             bool needsEndpointRefresh;
             lock (_driverStateGate)
             {
@@ -988,16 +995,30 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 .ApplySpatialModeAsync(mode)
                 .ConfigureAwait(false);
 
+            if (Volatile.Read(ref _spatialRequestSequence) != requestSeq)
+            {
+                return;
+            }
+
+            SpatialMode effectiveSpatialMode = spatialResult.Succeeded
+                ? mode
+                : (spatialResult.VerifiedActiveMode ?? SpatialMode.Off);
+
             DspApplyResult dspResult = await _profileApplier
                 .ApplyPlaybackDspAsync(
                     AudioEq.ToEqProfile(SelectedProfile?.Name ?? "Active"),
-                    mode,
+                    effectiveSpatialMode,
                     wavPath,
                     AudioEq.IsEqBypassed || IsHardwareEqActiveForConnectedDriver())
                 .ConfigureAwait(false);
 
             await _dispatcher.InvokeAsync(() =>
             {
+                if (Volatile.Read(ref _spatialRequestSequence) != requestSeq)
+                {
+                    return;
+                }
+
                 SpatialAudio.UpdateFromSwitchResult(spatialResult);
                 if (!dspResult.Succeeded)
                 {
@@ -1452,6 +1473,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             Microphone.IsBoomMicAttached = null;
         }
+        AudioEq.IsHardwareEqModeActive = IsHardwareEqActiveForConnectedDriver();
         NotifyEqStatusPresentation();
 
         if (_activeDriver.ConnectionState == HeadsetConnectionState.Connected &&
@@ -1958,6 +1980,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 or nameof(SpatialAudioViewModel.SelectedMode))
         {
             SpatialAudio.DspBackendName = DeviceDiagnostics.DspBackendName;
+            AudioEq.IsHardwareEqModeActive = IsHardwareEqActiveForConnectedDriver();
             UpdateDspRequirementPresentation();
             NotifyEqStatusPresentation();
         }
@@ -2008,7 +2031,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         ShowStatusBanner(
             $"{backendName} Required",
             message,
-            isError: false);
+            isError: false,
+            dismissOnUnsavedEdit: false);
     }
 
     private void NotifyEqStatusPresentation()
@@ -2027,7 +2051,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
 
         UserProfile snapshot = CaptureCurrentProfileSnapshot(SelectedProfile);
-        HasUnsavedChanges = !AreProfileSettingsEqual(SelectedProfile, snapshot);
+        bool hadUnsavedChanges = HasUnsavedChanges;
+        bool hasUnsavedChanges = !AreProfileSettingsEqual(SelectedProfile, snapshot);
+        HasUnsavedChanges = hasUnsavedChanges;
+
+        if (!hadUnsavedChanges && hasUnsavedChanges && IsStatusBannerOpen && !IsStatusBannerError && _dismissStatusBannerOnEdit)
+        {
+            _dismissStatusBannerOnEdit = false;
+            IsStatusBannerOpen = false;
+        }
     }
 
     private static bool AreProfileSettingsEqual(UserProfile baseline, UserProfile current)
@@ -2074,11 +2106,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                baseline.HardwareEqEnabled == current.HardwareEqEnabled;
     }
 
-    private void ShowStatusBanner(string title, string message, bool isError)
+    private void ShowStatusBanner(string title, string message, bool isError) =>
+        ShowStatusBanner(title, message, isError, dismissOnUnsavedEdit: !isError);
+
+    private void ShowStatusBanner(string title, string message, bool isError, bool dismissOnUnsavedEdit)
     {
         StatusBannerTitle = title;
         StatusBannerMessage = message;
         IsStatusBannerError = isError;
+        _dismissStatusBannerOnEdit = !isError && dismissOnUnsavedEdit;
         IsStatusBannerOpen = true;
     }
 
@@ -2142,6 +2178,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _audioEndpointService.EndpointsChanged -= OnEndpointsChanged;
 
         AudioEq.PropertyChanged -= OnChildSettingPropertyChanged;
+        AudioEq.BandsBatchChanged -= OnBandGainChanged;
         foreach (EqBandViewModel band in AudioEq.Bands)
         {
             band.GainChanged -= OnBandGainChanged;

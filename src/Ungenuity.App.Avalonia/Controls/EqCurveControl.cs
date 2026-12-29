@@ -1,6 +1,7 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
+using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -11,17 +12,16 @@ namespace Ungenuity.App.Avalonia.Controls;
 
 /// <summary>
 /// Interactive logarithmic 10-band parametric EQ canvas using DrawingContext.
-/// Supports smooth monotone cubic spline rendering, gradient area fill, draggable band nodes,
-/// hover/active readouts, and a muted flat-line state when bypassed.
+/// Supports smooth monotone cubic spline rendering, gradient area fill, draggable band nodes
+/// with 0.1 dB precision, hover/active readouts, and a muted flat-line state when bypassed.
 /// </summary>
 public sealed class EqCurveControl : Control
 {
-    private const double MinDb = -12.0;
-    private const double MaxDb = 12.0;
     private const double MinFreqHz = 24.0;
     private const double MaxFreqHz = 20000.0;
 
-    private static readonly double[] HorizontalGridDb = [12.0, 6.0, 0.0, -6.0, -12.0];
+    private static readonly double[] GridDb12 = [12.0, 6.0, 0.0, -6.0, -12.0];
+    private static readonly double[] GridDb8 = [8.0, 4.0, 0.0, -4.0, -8.0];
 
     public static readonly StyledProperty<IEnumerable<EqBandViewModel>?> BandsProperty =
         AvaloniaProperty.Register<EqCurveControl, IEnumerable<EqBandViewModel>?>(nameof(Bands));
@@ -38,10 +38,23 @@ public sealed class EqCurveControl : Control
     public static readonly StyledProperty<bool> IsReadOnlyProperty =
         AvaloniaProperty.Register<EqCurveControl, bool>(nameof(IsReadOnly));
 
+    public static readonly StyledProperty<double> MinDbProperty =
+        AvaloniaProperty.Register<EqCurveControl, double>(nameof(MinDb), -12.0);
+
+    public static readonly StyledProperty<double> MaxDbProperty =
+        AvaloniaProperty.Register<EqCurveControl, double>(nameof(MaxDb), 12.0);
+
+    public static readonly StyledProperty<ICommand?> DragStartedCommandProperty =
+        AvaloniaProperty.Register<EqCurveControl, ICommand?>(nameof(DragStartedCommand));
+
+    public static readonly StyledProperty<ICommand?> DragCompletedCommandProperty =
+        AvaloniaProperty.Register<EqCurveControl, ICommand?>(nameof(DragCompletedCommand));
+
     private readonly List<EqBandViewModel> _subscribedBands = [];
     private INotifyCollectionChanged? _subscribedCollection;
     private int _hoveredBandIndex = -1;
     private int _draggingBandIndex = -1;
+    private double? _draggingVisualDb;
 
     static EqCurveControl()
     {
@@ -51,6 +64,8 @@ public sealed class EqCurveControl : Control
             ShowBypassOverlayPillProperty,
             ShowFrequencyLabelsProperty,
             IsReadOnlyProperty,
+            MinDbProperty,
+            MaxDbProperty,
             IsEnabledProperty);
     }
 
@@ -82,6 +97,30 @@ public sealed class EqCurveControl : Control
     {
         get => GetValue(IsReadOnlyProperty);
         set => SetValue(IsReadOnlyProperty, value);
+    }
+
+    public double MinDb
+    {
+        get => GetValue(MinDbProperty);
+        set => SetValue(MinDbProperty, value);
+    }
+
+    public double MaxDb
+    {
+        get => GetValue(MaxDbProperty);
+        set => SetValue(MaxDbProperty, value);
+    }
+
+    public ICommand? DragStartedCommand
+    {
+        get => GetValue(DragStartedCommandProperty);
+        set => SetValue(DragStartedCommandProperty, value);
+    }
+
+    public ICommand? DragCompletedCommand
+    {
+        get => GetValue(DragCompletedCommandProperty);
+        set => SetValue(DragCompletedCommandProperty, value);
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -119,9 +158,20 @@ public sealed class EqCurveControl : Control
 
         if (_draggingBandIndex >= 0 && _draggingBandIndex < _subscribedBands.Count)
         {
-            double db = YToDb(pos.Y, plot);
-            double snapped = Math.Round(db * 2.0, MidpointRounding.AwayFromZero) / 2.0;
-            _subscribedBands[_draggingBandIndex].GainDb = Math.Clamp(snapped, MinDb, MaxDb);
+            double db = Math.Clamp(YToDb(pos.Y, plot), MinDb, MaxDb);
+            _draggingVisualDb = db;
+            double rounded = Math.Round(db, 1, MidpointRounding.AwayFromZero);
+            rounded = Math.Clamp(rounded, MinDb, MaxDb);
+            if (Math.Abs(rounded) < 1e-9)
+            {
+                rounded = 0.0;
+            }
+
+            if (Math.Abs(_subscribedBands[_draggingBandIndex].GainDb - rounded) > 1e-9)
+            {
+                _subscribedBands[_draggingBandIndex].GainDb = rounded;
+            }
+
             InvalidateVisual();
             e.Handled = true;
             return;
@@ -173,7 +223,16 @@ public sealed class EqCurveControl : Control
 
         if (e.ClickCount >= 2)
         {
-            _subscribedBands[hit].GainDb = 0.0;
+            ExecuteCommand(DragStartedCommand);
+            try
+            {
+                _subscribedBands[hit].GainDb = 0.0;
+            }
+            finally
+            {
+                ExecuteCommand(DragCompletedCommand);
+            }
+
             InvalidateVisual();
             e.Handled = true;
             return;
@@ -181,6 +240,8 @@ public sealed class EqCurveControl : Control
 
         _draggingBandIndex = hit;
         _hoveredBandIndex = hit;
+        _draggingVisualDb = _subscribedBands[hit].GainDb;
+        ExecuteCommand(DragStartedCommand);
         Cursor = new Cursor(StandardCursorType.SizeNorthSouth);
         e.Pointer.Capture(this);
         InvalidateVisual();
@@ -197,11 +258,39 @@ public sealed class EqCurveControl : Control
 
         if (_draggingBandIndex >= 0)
         {
-            _draggingBandIndex = -1;
-            Cursor = _hoveredBandIndex >= 0 ? new Cursor(StandardCursorType.Hand) : Cursor.Default;
-            e.Pointer.Capture(null);
-            InvalidateVisual();
+            EndNodeDrag(e.Pointer);
             e.Handled = true;
+        }
+    }
+
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        if (_draggingBandIndex >= 0)
+        {
+            EndNodeDrag(pointer: null);
+        }
+    }
+
+    private void EndNodeDrag(IPointer? pointer)
+    {
+        _draggingBandIndex = -1;
+        _draggingVisualDb = null;
+        Cursor = _hoveredBandIndex >= 0 ? new Cursor(StandardCursorType.Hand) : Cursor.Default;
+        if (pointer is not null && ReferenceEquals(pointer.Captured, this))
+        {
+            pointer.Capture(null);
+        }
+
+        ExecuteCommand(DragCompletedCommand);
+        InvalidateVisual();
+    }
+
+    private static void ExecuteCommand(ICommand? command)
+    {
+        if (command is not null && command.CanExecute(null))
+        {
+            command.Execute(null);
         }
     }
 
@@ -238,8 +327,9 @@ public sealed class EqCurveControl : Control
         var gridPen = new Pen(new SolidColorBrush(Color.Parse("#182234")), 1.0);
         var zeroPen = new Pen(new SolidColorBrush(Color.Parse("#29374E")), 1.25);
         IBrush axisTickBrush = new SolidColorBrush(Color.Parse("#BF94A3B8"));
+        double[] horizontalGridDb = MaxDb <= 8.01 && MinDb >= -8.01 ? GridDb8 : GridDb12;
 
-        foreach (double db in HorizontalGridDb)
+        foreach (double db in horizontalGridDb)
         {
             double y = DbToY(db, plot);
             bool isZero = Math.Abs(db) < 0.01;
@@ -284,7 +374,10 @@ public sealed class EqCurveControl : Control
         for (int i = 0; i < bands.Count; i++)
         {
             double x = FreqToX(bands[i].FrequencyHz, plot);
-            activePoints[i] = new Point(x, DbToY(bands[i].GainDb, plot));
+            double displayDb = i == _draggingBandIndex && _draggingVisualDb.HasValue
+                ? _draggingVisualDb.Value
+                : bands[i].GainDb;
+            activePoints[i] = new Point(x, DbToY(displayDb, plot));
             zeroPoints[i] = new Point(x, zeroY);
         }
 
@@ -534,16 +627,20 @@ public sealed class EqCurveControl : Control
         return plot.Left + t * plot.Width;
     }
 
-    private static double DbToY(double db, Rect plot)
+    private double DbToY(double db, Rect plot)
     {
-        double t = (Math.Clamp(db, MinDb, MaxDb) - MinDb) / (MaxDb - MinDb);
+        double min = MinDb;
+        double max = MaxDb <= min ? min + 1.0 : MaxDb;
+        double t = (Math.Clamp(db, min, max) - min) / (max - min);
         return plot.Bottom - t * plot.Height;
     }
 
-    private static double YToDb(double y, Rect plot)
+    private double YToDb(double y, Rect plot)
     {
+        double min = MinDb;
+        double max = MaxDb <= min ? min + 1.0 : MaxDb;
         double t = 1.0 - Math.Clamp((y - plot.Top) / plot.Height, 0.0, 1.0);
-        return MinDb + t * (MaxDb - MinDb);
+        return min + t * (max - min);
     }
 
     private int HitTestNode(Point pos, Rect plot)

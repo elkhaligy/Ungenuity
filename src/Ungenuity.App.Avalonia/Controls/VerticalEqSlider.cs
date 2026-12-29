@@ -1,6 +1,8 @@
+using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Metadata;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -8,18 +10,25 @@ using Avalonia.Media;
 namespace Ungenuity.App.Avalonia.Controls;
 
 /// <summary>
-/// Compact bipolar vertical EQ band fader (-12..+12 dB) with double-click reset to 0.0 dB
-/// and a single shared geometry model for both rendering and pointer hit-testing.
+/// Compact bipolar vertical EQ band fader (-12..+12 dB, 0.1 dB precision) with double-click reset to 0.0 dB,
+/// smooth continuous pointer dragging (zero thumb fight-back), and a single shared geometry model.
 /// </summary>
 [PseudoClasses(":dragging")]
 public sealed class VerticalEqSlider : Slider
 {
     public const double ThumbRadius = 5.5;
-    public const double TrackInset = ThumbRadius + 3.0;
+    public const double TrackInset = ThumbRadius + 4.0;
     public const double TrackWidth = 4.0;
+
+    public static readonly StyledProperty<ICommand?> DragStartedCommandProperty =
+        AvaloniaProperty.Register<VerticalEqSlider, ICommand?>(nameof(DragStartedCommand));
+
+    public static readonly StyledProperty<ICommand?> DragCompletedCommandProperty =
+        AvaloniaProperty.Register<VerticalEqSlider, ICommand?>(nameof(DragCompletedCommand));
 
     private bool _isDragging;
     private double _dragOffsetY;
+    private double? _dragVisualValue;
 
     static VerticalEqSlider()
     {
@@ -36,17 +45,37 @@ public sealed class VerticalEqSlider : Slider
         Orientation = Orientation.Vertical;
         Minimum = -12.0;
         Maximum = 12.0;
-        TickFrequency = 0.5;
-        SmallChange = 0.5;
+        TickFrequency = 0.1;
+        TickPlacement = TickPlacement.None;
+        SmallChange = 0.1;
         LargeChange = 1.0;
-        IsSnapToTickEnabled = true;
+        IsSnapToTickEnabled = false;
+        ClipToBounds = true;
+    }
+
+    public ICommand? DragStartedCommand
+    {
+        get => GetValue(DragStartedCommandProperty);
+        set => SetValue(DragStartedCommandProperty, value);
+    }
+
+    public ICommand? DragCompletedCommand
+    {
+        get => GetValue(DragCompletedCommandProperty);
+        set => SetValue(DragCompletedCommandProperty, value);
     }
 
     public (double TrackTop, double TrackBottom, double CenterX) GetTrackGeometry(Size bounds)
     {
-        double trackTop = TrackInset;
-        double trackBottom = Math.Max(trackTop + 1.0, bounds.Height - TrackInset);
         double centerX = Math.Round(bounds.Width / 2.0);
+        if (bounds.Height <= 1.0)
+        {
+            return (0.0, Math.Max(0.0, bounds.Height), centerX);
+        }
+
+        double inset = Math.Min(TrackInset, Math.Max(0.0, (bounds.Height - 1.0) / 2.0));
+        double trackTop = inset;
+        double trackBottom = Math.Max(trackTop + 1.0, bounds.Height - inset);
         return (trackTop, trackBottom, centerX);
     }
 
@@ -91,14 +120,19 @@ public sealed class VerticalEqSlider : Slider
         double max = Maximum <= min ? min + 1.0 : Maximum;
         double clamped = Math.Clamp(raw, min, max);
 
-        if (IsSnapToTickEnabled && TickFrequency > 0.0)
+        double step = IsSnapToTickEnabled && TickFrequency > 0.0
+            ? TickFrequency
+            : SmallChange;
+
+        if (step > 0.0)
         {
-            double stepIndex = Math.Round((clamped - min) / TickFrequency, MidpointRounding.AwayFromZero);
-            double snapped = Math.Round(min + stepIndex * TickFrequency, 6);
-            return Math.Clamp(snapped, min, max);
+            double stepIndex = Math.Round((clamped - min) / step, MidpointRounding.AwayFromZero);
+            double snapped = Math.Round(min + stepIndex * step, 6);
+            snapped = Math.Clamp(snapped, min, max);
+            return Math.Abs(snapped) < 1e-9 ? 0.0 : snapped;
         }
 
-        return clamped;
+        return Math.Abs(clamped) < 1e-9 ? 0.0 : clamped;
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
@@ -115,9 +149,17 @@ public sealed class VerticalEqSlider : Slider
         {
             EndDrag(e.Pointer);
             double resetValue = SnapValue(0.0);
-            if (Math.Abs(Value - resetValue) > 1e-9)
+            ExecuteCommand(DragStartedCommand);
+            try
             {
-                Value = resetValue;
+                if (Math.Abs(Value - resetValue) > 1e-9)
+                {
+                    Value = resetValue;
+                }
+            }
+            finally
+            {
+                ExecuteCommand(DragCompletedCommand);
             }
 
             InvalidateVisual();
@@ -127,22 +169,28 @@ public sealed class VerticalEqSlider : Slider
 
         Point pos = e.GetPosition(this);
         double thumbY = ValueToPosition(Value, Bounds.Size);
+
+        _isDragging = true;
+        PseudoClasses.Set(":dragging", true);
+        ExecuteCommand(DragStartedCommand);
+
         if (Math.Abs(pos.Y - thumbY) <= ThumbRadius + 5.0)
         {
             _dragOffsetY = pos.Y - thumbY;
+            _dragVisualValue = Value;
         }
         else
         {
             _dragOffsetY = 0.0;
-            double next = PositionToValue(pos.Y, Bounds.Size);
+            double continuous = PositionToValue(pos.Y, Bounds.Size, applySnap: false);
+            _dragVisualValue = continuous;
+            double next = SnapValue(continuous);
             if (Math.Abs(Value - next) > 1e-9)
             {
                 Value = next;
             }
         }
 
-        _isDragging = true;
-        PseudoClasses.Set(":dragging", true);
         e.Pointer.Capture(this);
         InvalidateVisual();
         e.Handled = true;
@@ -157,12 +205,16 @@ public sealed class VerticalEqSlider : Slider
         }
 
         Point pos = e.GetPosition(this);
-        double next = PositionToValue(pos.Y - _dragOffsetY, Bounds.Size);
+        double continuous = PositionToValue(pos.Y - _dragOffsetY, Bounds.Size, applySnap: false);
+        _dragVisualValue = continuous;
+
+        double next = SnapValue(continuous);
         if (Math.Abs(Value - next) > 1e-9)
         {
             Value = next;
         }
 
+        InvalidateVisual();
         e.Handled = true;
     }
 
@@ -215,15 +267,30 @@ public sealed class VerticalEqSlider : Slider
 
     private void EndDrag(IPointer? pointer)
     {
+        bool wasDragging = _isDragging;
         _isDragging = false;
         _dragOffsetY = 0.0;
+        _dragVisualValue = null;
         PseudoClasses.Set(":dragging", false);
         if (pointer is not null && ReferenceEquals(pointer.Captured, this))
         {
             pointer.Capture(null);
         }
 
+        if (wasDragging)
+        {
+            ExecuteCommand(DragCompletedCommand);
+        }
+
         InvalidateVisual();
+    }
+
+    private static void ExecuteCommand(ICommand? command)
+    {
+        if (command is not null && command.CanExecute(null))
+        {
+            command.Execute(null);
+        }
     }
 
     public override void Render(DrawingContext context)
@@ -243,7 +310,8 @@ public sealed class VerticalEqSlider : Slider
         double trackLeft = centerX - TrackWidth / 2.0;
         double span = Math.Max(1.0, bottom - top);
 
-        double thumbY = ValueToPosition(Value, Bounds.Size);
+        double renderValue = _isDragging && _dragVisualValue.HasValue ? _dragVisualValue.Value : Value;
+        double thumbY = ValueToPosition(renderValue, Bounds.Size);
         double zeroY = ValueToPosition(0.0, Bounds.Size);
 
         IBrush wellBrush = ResolveBrush("BgGraphWell", Color.Parse("#0C101A"));

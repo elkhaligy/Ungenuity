@@ -357,6 +357,54 @@ public sealed class Cloud3WiredDriverTests
             frame => AssertFramePrefix(frame, 0x20, 0x86, 0x01));
     }
 
+    [Theory]
+    [InlineData(0x03CC, @"\\?\hid#vid_03f0&pid_03cc&mi_04&col01#fake")]
+    [InlineData(0x0ACE, @"\\?\hid#vid_03f0&pid_0ace&mi_05&col04#fake")]
+    public async Task NewWiredRevisions_ConnectWithoutCol02OrMi03PathAndUseSameProtocol(
+        ushort expectedPid,
+        string nonStandardPath)
+    {
+        var stream = new FakeHidFeatureStream
+        {
+            CustomDevicePath = nonStandardPath,
+            SidetoneEnabledResponse = 0x01,
+            SidetoneGainResponse = 0xDF,
+        };
+        var transport = new FakeHidFeatureTransport
+        {
+            CurrentStream = stream,
+            IsPresent = true,
+            MatchProductId = expectedPid,
+        };
+        var traceLogger = new RecordingTraceLogger();
+        await using var driver = new Cloud3WiredDriver(transport, TimeSpan.Zero, traceLogger, expectedPid);
+
+        await driver.ConnectAsync();
+        Assert.True(driver.IsConnected);
+        Assert.Equal(expectedPid, driver.ProductId);
+
+        Assert.True(await driver.GetSidetoneEnabledAsync());
+        Assert.Equal(50, await driver.GetSidetoneLevelAsync());
+        await driver.SetSidetoneEnabledAsync(false);
+
+        Assert.Contains(stream.SentFrames, frame => frame[0] == 0x20 && frame[1] == 0x86 && frame[2] == 0x00);
+
+        string expectedLabel = $"HyperX Cloud III Wired (0x{expectedPid:X4})";
+        Assert.Contains(traceLogger.InfoEntries, e => e.Label == expectedLabel && e.Message.Contains("Connected", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ConnectAsync_WhenNotFound_ErrorMessageListsAllSupportedWiredPids()
+    {
+        var transport = new FakeHidFeatureTransport { IsPresent = false };
+        await using var driver = new Cloud3WiredDriver(transport, TimeSpan.Zero);
+
+        IOException ex = await Assert.ThrowsAsync<IOException>(() => driver.ConnectAsync());
+        Assert.Contains("0x089D", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("0x03CC", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("0x0ACE", ex.Message, StringComparison.Ordinal);
+    }
+
     private static void AssertFramePrefix(byte[] frame, byte b0, byte b1, byte b2)
     {
         Assert.Equal(Cloud3WiredPacketBuilder.ReportLength, frame.Length);
@@ -371,6 +419,7 @@ public sealed class Cloud3WiredDriverTests
 
         public FakeHidFeatureStream? CurrentStream { get; set; }
         public bool IsPresent { get; set; }
+        public ushort? MatchProductId { get; set; }
         public int OpenCount { get; private set; }
 
         public bool TryOpenFeatureStream(
@@ -381,7 +430,8 @@ public sealed class Cloud3WiredDriverTests
             int expectedFeatureReportLength,
             [NotNullWhen(true)] out IHidFeatureStream? stream)
         {
-            if (IsPresent && CurrentStream is not null)
+            if (IsPresent && CurrentStream is not null &&
+                (!MatchProductId.HasValue || MatchProductId.Value == productId))
             {
                 OpenCount++;
                 stream = CurrentStream;
@@ -401,6 +451,7 @@ public sealed class Cloud3WiredDriverTests
             string? devicePath = null) =>
             IsPresent &&
             CurrentStream is not null &&
+            (!MatchProductId.HasValue || MatchProductId.Value == productId) &&
             (string.IsNullOrEmpty(devicePath) ||
              string.Equals(CurrentStream.DevicePath, devicePath, StringComparison.OrdinalIgnoreCase));
 
@@ -411,7 +462,8 @@ public sealed class Cloud3WiredDriverTests
     {
         private byte _lastQueryCommand;
 
-        public string DevicePath => @"\\?\hid#vid_03f0&pid_089d&mi_03&col02#fake";
+        public string? CustomDevicePath { get; set; }
+        public string DevicePath => CustomDevicePath ?? @"\\?\hid#vid_03f0&pid_089d&mi_03&col02#fake";
         public bool IsDisposed { get; private set; }
         public bool ThrowIoOnSetFeature { get; set; }
         public bool ThrowIoOnSaveDefaultGain { get; set; }

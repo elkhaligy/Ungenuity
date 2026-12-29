@@ -1,3 +1,4 @@
+using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Metadata;
@@ -32,8 +33,21 @@ public sealed class PrecisionSlider : Slider
     public static readonly StyledProperty<bool> ForceHoverPreviewProperty =
         AvaloniaProperty.Register<PrecisionSlider, bool>(nameof(ForceHoverPreview));
 
+    public static readonly StyledProperty<bool> DoubleClickResetsToZeroProperty =
+        AvaloniaProperty.Register<PrecisionSlider, bool>(nameof(DoubleClickResetsToZero));
+
+    public static readonly StyledProperty<bool> QuantizeToSmallChangeProperty =
+        AvaloniaProperty.Register<PrecisionSlider, bool>(nameof(QuantizeToSmallChange));
+
+    public static readonly StyledProperty<ICommand?> DragStartedCommandProperty =
+        AvaloniaProperty.Register<PrecisionSlider, ICommand?>(nameof(DragStartedCommand));
+
+    public static readonly StyledProperty<ICommand?> DragCompletedCommandProperty =
+        AvaloniaProperty.Register<PrecisionSlider, ICommand?>(nameof(DragCompletedCommand));
+
     private bool _isDragging;
     private double _dragOffsetX;
+    private double? _dragVisualValue;
 
     static PrecisionSlider()
     {
@@ -81,6 +95,30 @@ public sealed class PrecisionSlider : Slider
     {
         get => GetValue(ForceHoverPreviewProperty);
         set => SetValue(ForceHoverPreviewProperty, value);
+    }
+
+    public bool DoubleClickResetsToZero
+    {
+        get => GetValue(DoubleClickResetsToZeroProperty);
+        set => SetValue(DoubleClickResetsToZeroProperty, value);
+    }
+
+    public bool QuantizeToSmallChange
+    {
+        get => GetValue(QuantizeToSmallChangeProperty);
+        set => SetValue(QuantizeToSmallChangeProperty, value);
+    }
+
+    public ICommand? DragStartedCommand
+    {
+        get => GetValue(DragStartedCommandProperty);
+        set => SetValue(DragStartedCommandProperty, value);
+    }
+
+    public ICommand? DragCompletedCommand
+    {
+        get => GetValue(DragCompletedCommandProperty);
+        set => SetValue(DragCompletedCommandProperty, value);
     }
 
     public (double TrackStart, double TrackEnd, double TrackY) GetTrackGeometry(Size bounds)
@@ -139,6 +177,14 @@ public sealed class PrecisionSlider : Slider
             return Math.Clamp(snapped, min, max);
         }
 
+        if (!IsSnapToTickEnabled && QuantizeToSmallChange && SmallChange > 0.0)
+        {
+            double stepIndex = Math.Round((clamped - min) / SmallChange, MidpointRounding.AwayFromZero);
+            double snapped = Math.Round(min + stepIndex * SmallChange, 6);
+            snapped = Math.Clamp(snapped, min, max);
+            return Math.Abs(snapped) < 1e-9 ? 0.0 : snapped;
+        }
+
         return clamped;
     }
 
@@ -152,24 +198,53 @@ public sealed class PrecisionSlider : Slider
 
         Focus();
 
+        if (DoubleClickResetsToZero && e.ClickCount >= 2)
+        {
+            EndDrag(e.Pointer);
+            double resetValue = SnapValue(Math.Clamp(ZeroValue, Minimum, Maximum));
+            ExecuteCommand(DragStartedCommand);
+            try
+            {
+                if (Math.Abs(Value - resetValue) > 1e-9)
+                {
+                    Value = resetValue;
+                }
+            }
+            finally
+            {
+                ExecuteCommand(DragCompletedCommand);
+            }
+
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+
         Point pos = e.GetPosition(this);
         double thumbX = ValueToPosition(Value, Bounds.Size);
+        bool smoothVisual = !IsSnapToTickEnabled && QuantizeToSmallChange;
+
+        _isDragging = true;
+        PseudoClasses.Set(":dragging", true);
+        ExecuteCommand(DragStartedCommand);
+
         if (Math.Abs(pos.X - thumbX) <= ThumbRadius + 4.0)
         {
             _dragOffsetX = pos.X - thumbX;
+            _dragVisualValue = smoothVisual ? Value : null;
         }
         else
         {
             _dragOffsetX = 0.0;
-            double next = PositionToValue(pos.X, Bounds.Size);
+            double continuous = PositionToValue(pos.X, Bounds.Size, applySnap: false);
+            _dragVisualValue = smoothVisual ? continuous : null;
+            double next = SnapValue(continuous);
             if (Math.Abs(Value - next) > 1e-9)
             {
                 Value = next;
             }
         }
 
-        _isDragging = true;
-        PseudoClasses.Set(":dragging", true);
         e.Pointer.Capture(this);
         InvalidateVisual();
         e.Handled = true;
@@ -184,10 +259,19 @@ public sealed class PrecisionSlider : Slider
         }
 
         Point pos = e.GetPosition(this);
-        double next = PositionToValue(pos.X - _dragOffsetX, Bounds.Size);
+        bool smoothVisual = !IsSnapToTickEnabled && QuantizeToSmallChange;
+        double continuous = PositionToValue(pos.X - _dragOffsetX, Bounds.Size, applySnap: false);
+        _dragVisualValue = smoothVisual ? continuous : null;
+
+        double next = SnapValue(continuous);
         if (Math.Abs(Value - next) > 1e-9)
         {
             Value = next;
+        }
+
+        if (smoothVisual)
+        {
+            InvalidateVisual();
         }
 
         e.Handled = true;
@@ -242,15 +326,30 @@ public sealed class PrecisionSlider : Slider
 
     private void EndDrag(IPointer? pointer)
     {
+        bool wasDragging = _isDragging;
         _isDragging = false;
         _dragOffsetX = 0.0;
+        _dragVisualValue = null;
         PseudoClasses.Set(":dragging", false);
         if (pointer is not null && ReferenceEquals(pointer.Captured, this))
         {
             pointer.Capture(null);
         }
 
+        if (wasDragging)
+        {
+            ExecuteCommand(DragCompletedCommand);
+        }
+
         InvalidateVisual();
+    }
+
+    private static void ExecuteCommand(ICommand? command)
+    {
+        if (command is not null && command.CanExecute(null))
+        {
+            command.Execute(null);
+        }
     }
 
     public override void Render(DrawingContext context)
@@ -270,7 +369,8 @@ public sealed class PrecisionSlider : Slider
         double span = Math.Max(1.0, right - left);
         double trackTop = trackY - TrackHeight / 2.0;
 
-        double thumbX = ValueToPosition(Value, Bounds.Size);
+        double renderValue = _isDragging && _dragVisualValue.HasValue ? _dragVisualValue.Value : Value;
+        double thumbX = ValueToPosition(renderValue, Bounds.Size);
 
         IBrush wellBrush = ResolveBrush("BgGraphWell", Color.Parse("#0C101A"));
         IBrush borderBrush = ResolveBrush("BorderSubtle", Color.Parse("#1E293B"));

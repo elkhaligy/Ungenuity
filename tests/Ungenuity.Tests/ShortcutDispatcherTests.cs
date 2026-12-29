@@ -91,6 +91,38 @@ public sealed class ShortcutDispatcherTests
     }
 
     [Fact]
+    public async Task ToggleSpatialAudio_WhenDtsReadbackFails_FallsBackOnceToWindowsSonicWithoutLooping()
+    {
+        using var harness = new ShortcutHarness(HeadsetCapabilities.None);
+        harness.Spatial.FailDts = true;
+        harness.MainViewModel.Shortcuts.UpdateSettings(new ShortcutSettings
+        {
+            Enabled = true,
+            Bindings = [new(ShortcutAction.ToggleSpatialAudio, new ShortcutTrigger(ShortcutInputKind.Keyboard, ShortcutKey.F9))],
+        });
+        await harness.MainViewModel.InitializeAsync();
+
+        // Prime _lastNonOffSpatialMode by manually loading a DTS profile.
+        harness.MainViewModel.SpatialAudio.LoadFromProfile(SpatialMode.DtsHeadphoneX, null);
+        // Toggle OFF -> remembers DTS.
+        await harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleSpatialAudio, true));
+        Assert.Equal(SpatialMode.Off, harness.MainViewModel.SpatialAudio.SelectedMode);
+
+        harness.Spatial.RequestedModes.Clear();
+        // Toggle ON -> tries DTS (fails readback, reverts to Off), falls back ONCE to WindowsSonic.
+        await harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleSpatialAudio, true));
+
+        Assert.Equal([SpatialMode.DtsHeadphoneX, SpatialMode.WindowsSonic], harness.Spatial.RequestedModes);
+        Assert.Equal(SpatialMode.WindowsSonic, harness.MainViewModel.SpatialAudio.SelectedMode);
+
+        // Next toggle OFF -> ON remembers WindowsSonic directly without re-hitting DTS failure.
+        harness.Spatial.RequestedModes.Clear();
+        await harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleSpatialAudio, true));
+        await harness.Dispatcher.HandleTriggerAsync(new ShortcutTriggeredEventArgs(ShortcutAction.ToggleSpatialAudio, true));
+        Assert.Equal([SpatialMode.Off, SpatialMode.WindowsSonic], harness.Spatial.RequestedModes);
+    }
+
+    [Fact]
     public async Task PushToMuteMic_WhenInitiallyMuted_RemainsMutedAfterRelease()
     {
         using var harness = new ShortcutHarness(HeadsetCapabilities.None);
@@ -406,13 +438,26 @@ public sealed class ShortcutDispatcherTests
     private sealed class FakeSpatialAudioService : ISpatialAudioService
     {
         public SpatialMode LastSetMode { get; private set; }
+        public bool FailDts { get; set; }
+        public List<SpatialMode> RequestedModes { get; } = [];
         public void SetAudioTarget(HeadsetAudioTarget audioTarget) { }
         public void SetResolvedPlaybackEndpoint(AudioEndpointInfo? playbackEndpoint) { }
         public Task<SpatialMode> GetActiveModeAsync(CancellationToken cancellationToken = default) => Task.FromResult(LastSetMode);
         public Task<SpatialSwitchResult> SetModeAsync(SpatialMode mode, CancellationToken cancellationToken = default)
         {
+            RequestedModes.Add(mode);
+            if (FailDts && mode == SpatialMode.DtsHeadphoneX)
+            {
+                return Task.FromResult(new SpatialSwitchResult(
+                    Succeeded: false,
+                    RequestedMode: SpatialMode.DtsHeadphoneX,
+                    ExitCode: 0,
+                    ErrorMessage: "DTS Headphone:X could not be enabled.",
+                    VerifiedActiveMode: SpatialMode.Off));
+            }
+
             LastSetMode = mode;
-            return Task.FromResult(new SpatialSwitchResult(true, mode, ExitCode: 0));
+            return Task.FromResult(new SpatialSwitchResult(true, mode, ExitCode: 0, VerifiedActiveMode: mode));
         }
         public Task<IReadOnlyList<SpatialMode>> GetAvailableModesAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<SpatialMode>>([SpatialMode.Off, SpatialMode.WindowsSonic, SpatialMode.DtsHeadphoneX, SpatialMode.HeSuVi]);

@@ -7,7 +7,7 @@ using Ungenuity.Hardware.Hid.Transport;
 namespace Ungenuity.Hardware.Hid.Drivers;
 
 /// <summary>
-/// USB HID driver for HyperX Cloud III Wired (VID 0x03F0, PID 0x089D, Usage 0x01C0:0x0001).
+/// USB HID driver for HyperX Cloud III Wired (VID 0x03F0, PID 0x089D / 0x03CC / 0x0ACE, Usage 0x01C0:0x0001).
 /// </summary>
 public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
 {
@@ -16,28 +16,42 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
         HeadsetCapabilities.SidetoneToggle | HeadsetCapabilities.SidetoneLevel;
 
     private readonly IHidFeatureTransport _transport;
+    private readonly IReadOnlyList<ushort> _candidateProductIds;
     private readonly TimeSpan _queryResponseDelay;
     private IHidFeatureStream? _stream;
+    private ushort? _activeProductId;
     private bool _defaultGainSaveAttempted;
 
     public Cloud3WiredDriver(IHidTraceLogger? traceLogger = null)
         : this(
             new HidSharpFeatureTransport(),
             TimeSpan.FromMilliseconds(Cloud3WiredPacketBuilder.QueryResponseDelayMs),
-            traceLogger)
+            traceLogger,
+            preferredProductId: null)
+    {
+    }
+
+    public Cloud3WiredDriver(ushort preferredProductId, IHidTraceLogger? traceLogger = null)
+        : this(
+            new HidSharpFeatureTransport(),
+            TimeSpan.FromMilliseconds(Cloud3WiredPacketBuilder.QueryResponseDelayMs),
+            traceLogger,
+            preferredProductId)
     {
     }
 
     internal Cloud3WiredDriver(
         IHidFeatureTransport transport,
         TimeSpan queryResponseDelay,
-        IHidTraceLogger? traceLogger = null)
+        IHidTraceLogger? traceLogger = null,
+        ushort? preferredProductId = null)
         : base(traceLogger)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _queryResponseDelay = queryResponseDelay < TimeSpan.Zero
             ? throw new ArgumentOutOfRangeException(nameof(queryResponseDelay))
             : queryResponseDelay;
+        _candidateProductIds = BuildCandidateProductIds(preferredProductId);
     }
 
     public override string DisplayName => DefaultDisplayName;
@@ -50,7 +64,7 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
 
     public override ushort? VendorId => Cloud3WiredPacketBuilder.VendorId;
 
-    public override ushort? ProductId => Cloud3WiredPacketBuilder.ProductId;
+    public override ushort? ProductId => _activeProductId ?? _candidateProductIds[0];
 
     public Task<bool> GetSidetoneEnabledAsync(CancellationToken cancellationToken = default) =>
         ExecuteFeatureOperationAsync(async ct =>
@@ -124,9 +138,10 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
 
     protected override bool IsTransportOpenAndPresentLocked() =>
         _stream is not null &&
+        _activeProductId.HasValue &&
         _transport.IsDevicePresent(
             Cloud3WiredPacketBuilder.VendorId,
-            Cloud3WiredPacketBuilder.ProductId,
+            _activeProductId.Value,
             Cloud3WiredPacketBuilder.TargetUsagePage,
             Cloud3WiredPacketBuilder.TargetUsage,
             Cloud3WiredPacketBuilder.ReportLength,
@@ -134,27 +149,32 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
 
     protected override bool TryOpenTransportLocked()
     {
-        if (!_transport.TryOpenFeatureStream(
-                Cloud3WiredPacketBuilder.VendorId,
-                Cloud3WiredPacketBuilder.ProductId,
-                Cloud3WiredPacketBuilder.TargetUsagePage,
-                Cloud3WiredPacketBuilder.TargetUsage,
-                Cloud3WiredPacketBuilder.ReportLength,
-                out IHidFeatureStream? newStream))
+        foreach (ushort pid in _candidateProductIds)
         {
-            LogTraceInfo("Connect failed: HID control interface not found or could not be opened.");
-            return false;
+            if (_transport.TryOpenFeatureStream(
+                    Cloud3WiredPacketBuilder.VendorId,
+                    pid,
+                    Cloud3WiredPacketBuilder.TargetUsagePage,
+                    Cloud3WiredPacketBuilder.TargetUsage,
+                    Cloud3WiredPacketBuilder.ReportLength,
+                    out IHidFeatureStream? newStream))
+            {
+                _stream = newStream;
+                _activeProductId = pid;
+                LogTraceInfo($"Connected ({newStream.DevicePath}).");
+                return true;
+            }
         }
 
-        _stream = newStream;
-        LogTraceInfo($"Connected ({newStream.DevicePath}).");
-        return true;
+        LogTraceInfo("Connect failed: HID control interface not found or could not be opened.");
+        return false;
     }
 
     protected override IOException CreateTransportOpenFailedException() =>
         new(
             $"HyperX Cloud III Wired HID control interface (VID 0x{Cloud3WiredPacketBuilder.VendorId:X4}, " +
-            $"PID 0x{Cloud3WiredPacketBuilder.ProductId:X4}, Usage 0x{Cloud3WiredPacketBuilder.TargetUsagePage:X4}:" +
+            $"PIDs {string.Join(" / ", _candidateProductIds.Select(static p => $"0x{p:X4}"))}, " +
+            $"Usage 0x{Cloud3WiredPacketBuilder.TargetUsagePage:X4}:" +
             $"0x{Cloud3WiredPacketBuilder.TargetUsage:X4}, {Cloud3WiredPacketBuilder.ReportLength}-byte Feature Report) " +
             "was not found or could not be opened.");
 
@@ -273,6 +293,26 @@ public sealed class Cloud3WiredDriver : HidHeadsetDriverBase, ISidetoneControl
         finally
         {
             _stream = null;
+            _activeProductId = null;
         }
+    }
+
+    private static IReadOnlyList<ushort> BuildCandidateProductIds(ushort? preferredProductId)
+    {
+        if (!preferredProductId.HasValue)
+        {
+            return Cloud3WiredPacketBuilder.ProductIds;
+        }
+
+        var list = new List<ushort> { preferredProductId.Value };
+        foreach (ushort pid in Cloud3WiredPacketBuilder.ProductIds)
+        {
+            if (pid != preferredProductId.Value)
+            {
+                list.Add(pid);
+            }
+        }
+
+        return list;
     }
 }

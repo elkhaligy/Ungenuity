@@ -806,4 +806,32 @@ public sealed class PipeWireEndpointServiceTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    [Theory]
+    [InlineData(0x03CC, true)]
+    [InlineData(0x0ACE, true)]
+    [InlineData(0x0FCC, false)]
+    public void PipeWireHeadsetMatcher_MatchesNew2026Cloud3WiredAndWirelessPids(int productId, bool isWired)
+    {
+        var nodes = new[]
+        {
+            new PipeWireNodeInfo(
+                Id: 100,
+                Name: "alsa_output.usb-HP_HyperX_Test-00.analog-stereo",
+                MediaClass: "Audio/Sink",
+                Description: "USB Audio Analog Stereo",
+                DeviceDescription: "HyperX Audio",
+                AlsaCardName: null,
+                DeviceId: 10,
+                VendorId: 0x03F0,
+                ProductId: productId,
+                IsDefault: true),
+        };
+
+        HeadsetAudioTarget target = isWired ? HeadsetAudioTarget.Cloud3Wired : HeadsetAudioTarget.Cloud3Wireless;
+        PipeWireNodeInfo? matched = PipeWireHeadsetMatcher.FindBestMatch(nodes, target, isCapture: false);
+
+        Assert.NotNull(matched);
+        Assert.Equal(100, matched.Id);
+    }
 }
